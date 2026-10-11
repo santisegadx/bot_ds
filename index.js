@@ -28,7 +28,12 @@ const client = new Client({
 });
 
 // 2. Inicializar el reproductor
-const player = new Player(client);
+const player = new Player(client, {
+    ytdlOptions: {
+        quality: 'highestaudio', // Solo audio, nunca descargar el video completo
+        highWaterMark: 1 << 25   // Aumentar el buffer a ~32MB para evitar cortes en la nube
+    }
+});
 
 // 3. Eventos del reproductor
 // NOTA: Se ha eliminado el envío del mensaje en 'playerStart' para evitar el spam en el chat.
