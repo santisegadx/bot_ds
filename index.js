@@ -78,8 +78,12 @@ client.on('messageCreate', async (message) => {
     const command = args.shift().toLowerCase();
 
     if (command === 'play') {
-        const query = args.join(' ');
+        let query = args.join(' ');
         if (!query) return message.reply('❌ Por favor, escribe el nombre de una canción o un enlace.');
+
+        if (query.includes('youtube.com') || query.includes('youtu.be')) {
+            query = query.split('&si=')[0].split('?si=')[0];
+        }
 
         const channel = message.member.voice.channel;
         if (!channel) return message.reply('❌ ¡Debes estar conectado a un canal de voz primero!');
