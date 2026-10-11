@@ -60,7 +60,7 @@ client.on('messageCreate', async (message) => {
 
     if (command === 'play') {
         const query = args.join(' ');
-        if (!query) return message.reply('❌ Por favor, escribe el nombre de una canción o un enlace (Ej: `!play shape of you`).');
+        if (!query) return message.reply('❌ Por favor, escribe el nombre de una canción o un enlace.');
 
         const channel = message.member.voice.channel;
         if (!channel) return message.reply('❌ ¡Debes estar conectado a un canal de voz primero!');
@@ -68,21 +68,21 @@ client.on('messageCreate', async (message) => {
         const searchMessage = await message.reply(`🔍 Buscando \`${query}\`...`);
 
         try {
-            const result = await player.search(query);
-            if (result.isEmpty()) {
-                return searchMessage.edit('❌ No encontré ninguna canción para esa búsqueda.');
-            }
-
-            const track = result.tracks[0];
-            await searchMessage.edit(`🎧 Encontré **${track.title}**. Conectando al canal de voz...`);
-
-            await player.play(channel, result, {
+            // Extraemos también "searchResult" para saber exactamente qué encontró el bot
+            const { track, searchResult } = await player.play(channel, query, {
                 nodeOptions: { metadata: message }
             });
+
+            // Verificamos si el resultado incluye una playlist
+            if (searchResult.hasPlaylist()) {
+                return searchMessage.edit(`🎶 Playlist **${searchResult.playlist.title}** añadida con **${searchResult.tracks.length}** canciones a la cola.`);
+            }
+
+            // Si es solo una canción individual
             return searchMessage.edit(`🎶 **${track.title}** añadida a la cola.`);
         } catch (e) {
             console.error(e);
-            return searchMessage.edit(`❌ Ocurrió un error al intentar reproducir la canción.`);
+            return searchMessage.edit(`❌ Ocurrió un error al intentar reproducir.`);
         }
     }
 
@@ -92,6 +92,23 @@ client.on('messageCreate', async (message) => {
 
         queue.node.skip();
         return message.reply('⏭️ Canción saltada.');
+    }
+
+    // --- NUEVO: Comando AUTOPLAY ---
+    if (command === 'autoplay') {
+        const queue = player.nodes.get(message.guild);
+        if (!queue) return message.reply('❌ Primero debes poner a reproducir al menos una canción (!play).');
+
+        // Alternar entre prendido y apagado
+        const isAutoplay = queue.repeatMode === 3; // El modo 3 es el Autoplay en la librería
+
+        if (isAutoplay) {
+            queue.setRepeatMode(0); // Apagar
+            return message.reply('🛑 Reproducción automática desactivada.');
+        } else {
+            queue.setRepeatMode(3); // Encender Autoplay
+            return message.reply('♾️ Reproducción automática activada. El bot seguirá agregando música relacionada de YouTube.');
+        }
     }
 
     if (command === 'stop') {
