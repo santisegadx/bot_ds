@@ -50,18 +50,23 @@ client.once('ready', async () => {
     console.log('Cargando motores de audio...');
     
     try {
-        // 1. Cargamos el extractor oficial de YouTube junto a los demás para que lea las listas
-        const { YouTubeExtractor, SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor } = require('@discord-player/extractor');
-        await player.extractors.loadMulti([YouTubeExtractor, SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor]);
+        // 1. Traemos la lista completa y oficial de motores por defecto
+        const { DefaultExtractors } = require('@discord-player/extractor');
         
-        // 2. Cargamos nuestro motor anti-bloqueos (Youtubei) que se encargará del audio
+        // 2. Filtramos la lista para cargar todos (Spotify, etc.) excepto el YouTube original roto
+        const motoresSeguros = DefaultExtractors.filter(ext => ext && ext.name !== 'YouTubeExtractor');
+        
+        // 3. Cargamos los motores seguros sin riesgo de errores "undefined"
+        await player.extractors.loadMulti(motoresSeguros);
+        
+        // 4. Cargamos de forma segura nuestro motor anti-bloqueos para YouTube
         const youtubei = require("discord-player-youtubei");
         const extractorSeguro = youtubei.YoutubeiExtractor || youtubei.default || youtubei;
         await player.extractors.register(extractorSeguro, {});
         
         console.log(`✅ ¡Bot conectado como ${client.user.tag}!`);
         console.log('Motores activos:', player.extractors.store.map(e => e.identifier).join(', '));
-        console.log('Esperando comandos (!play, !skip, !stop, !autoplay)...');
+        console.log('Esperando comandos (!play, !skip, !stop)...');
     } catch (error) {
         console.error("❌ Error al cargar los motores de audio:", error);
     }
