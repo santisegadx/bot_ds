@@ -1,6 +1,21 @@
 require('dotenv').config();
+const express = require('express');
 const { Client, GatewayIntentBits } = require('discord.js');
 const { Player } = require('discord-player');
+
+// ==========================================
+// 0. Servidor Web para Render (Keep-Alive)
+// ==========================================
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+    res.send('🎵 Bot de música activo y funcionando 24/7');
+});
+
+app.listen(PORT, () => {
+    console.log(`🌐 Servidor HTTP escuchando en el puerto ${PORT}`);
+});
 
 // 1. Inicializar el cliente de Discord
 const client = new Client({
