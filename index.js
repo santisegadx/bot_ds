@@ -33,10 +33,6 @@ const client = new Client({
 const player = new Player(client);
 
 // 3. Eventos del reproductor
-player.events.on('playerStart', (queue, track) => {
-    queue.metadata.channel.send(`▶️ Reproduciendo ahora: **${track.title}**`);
-});
-
 player.events.on('playerError', (queue, error) => {
     console.log(`❌ [Error de audio] No se pudo reproducir la pista: ${error.message}`);
 });
