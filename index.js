@@ -37,12 +37,18 @@ client.once('ready', async () => {
     console.log('Cargando motores de audio...');
     
     try {
-        const { YoutubeExtractor } = require('discord-player-youtubei');
-        await player.extractors.register(YoutubeExtractor, {});
+        // 1. Cargamos Spotify y otros motores estables con el método nuevo
+        const { SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor } = require('@discord-player/extractor');
+        await player.extractors.loadMulti([SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor]);
+        
+        // 2. Cargamos el motor de YouTube con la importación 100% segura
+        const youtubei = require("discord-player-youtubei");
+        const extractorSeguro = youtubei.YoutubeiExtractor || youtubei.default || youtubei;
+        await player.extractors.register(extractorSeguro, {});
         
         console.log(`✅ ¡Bot conectado como ${client.user.tag}!`);
         console.log('Motores activos:', player.extractors.store.map(e => e.identifier).join(', '));
-        console.log('Esperando comandos (!play, !skip, !stop)...');
+        console.log('Esperando comandos (!play, !skip, !stop, !autoplay)...');
     } catch (error) {
         console.error("❌ Error al cargar los motores de audio:", error);
     }
