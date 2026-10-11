@@ -50,11 +50,11 @@ client.once('ready', async () => {
     console.log('Cargando motores de audio...');
     
     try {
-        // 1. Cargamos Spotify y otros motores estables con el método nuevo
-        const { SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor } = require('@discord-player/extractor');
-        await player.extractors.loadMulti([SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor]);
+        // 1. Cargamos el extractor oficial de YouTube junto a los demás para que lea las listas
+        const { YouTubeExtractor, SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor } = require('@discord-player/extractor');
+        await player.extractors.loadMulti([YouTubeExtractor, SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor]);
         
-        // 2. Cargamos el motor de YouTube con la importación 100% segura
+        // 2. Cargamos nuestro motor anti-bloqueos (Youtubei) que se encargará del audio
         const youtubei = require("discord-player-youtubei");
         const extractorSeguro = youtubei.YoutubeiExtractor || youtubei.default || youtubei;
         await player.extractors.register(extractorSeguro, {});
@@ -81,8 +81,12 @@ client.on('messageCreate', async (message) => {
         let query = args.join(' ');
         if (!query) return message.reply('❌ Por favor, escribe el nombre de una canción o un enlace.');
 
+        // Limpieza automática de rastreadores y forzado de "www." para evitar errores N/A
         if (query.includes('youtube.com') || query.includes('youtu.be')) {
             query = query.split('&si=')[0].split('?si=')[0];
+            if (query.startsWith('https://youtube.com')) {
+                query = query.replace('https://youtube.com', 'https://www.youtube.com');
+            }
         }
 
         const channel = message.member.voice.channel;
@@ -91,14 +95,17 @@ client.on('messageCreate', async (message) => {
         const searchMessage = await message.reply(`🔍 Buscando \`${query}\`...`);
 
         try {
+            // Ejecutamos la búsqueda y extraemos tanto la primera pista como el resultado completo
             const { track, searchResult } = await player.play(channel, query, {
                 nodeOptions: { metadata: message }
             });
 
+            // Si el bot detecta que el enlace es una playlist completa
             if (searchResult.hasPlaylist()) {
                 return searchMessage.edit(`🎶 Playlist **${searchResult.playlist.title}** añadida con **${searchResult.tracks.length}** canciones a la cola.`);
             }
 
+            // Si es solo una canción individual
             return searchMessage.edit(`🎶 **${track.title}** añadida a la cola.`);
         } catch (e) {
             console.error(e);
