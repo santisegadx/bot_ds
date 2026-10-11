@@ -1,25 +1,8 @@
 require('dotenv').config();
-const express = require('express');
 const { Client, GatewayIntentBits } = require('discord.js');
 const { Player } = require('discord-player');
 
-// ==========================================
-// 0. Servidor Web para Render (Keep-Alive)
-// ==========================================
-const app = express();
-const PORT = process.env.PORT || 3000;
-
-app.get('/', (req, res) => {
-    res.send('🎵 Bot de música activo y funcionando 24/7');
-});
-
-app.listen(PORT, () => {
-    console.log(`🌐 Servidor HTTP escuchando en el puerto ${PORT}`);
-});
-
-// ==========================================
 // 1. Inicializar el cliente de Discord
-// ==========================================
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
@@ -33,6 +16,7 @@ const client = new Client({
 const player = new Player(client);
 
 // 3. Eventos del reproductor
+// NOTA: Se ha eliminado el envío del mensaje en 'playerStart' para evitar el spam en el chat.
 player.events.on('playerError', (queue, error) => {
     console.log(`❌ [Error de audio] No se pudo reproducir la pista: ${error.message}`);
 });
@@ -48,25 +32,24 @@ player.events.on('debug', (queue, message) => {
 // 4. Evento de encendido (AQUÍ CARGAMOS LOS MOTORES)
 client.once('ready', async () => {
     console.log('Cargando motores de audio...');
-    
+
     try {
-        // 1. Traemos la lista completa y oficial de motores por defecto
-        const { DefaultExtractors } = require('@discord-player/extractor');
+        // 1. Cargamos el extractor de YouTube modificado para que LEA las listas correctamente
+        const { YoutubeExtractor } = require('discord-player-youtubei');
+        await player.extractors.register(YoutubeExtractor, {});
         
-        // 2. Filtramos la lista para cargar todos (Spotify, etc.) excepto el YouTube original roto
-        const motoresSeguros = DefaultExtractors.filter(ext => ext && ext.name !== 'YouTubeExtractor');
+        // 2. Cargamos Spotify y otros motores estables
+        const { SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor } = require('@discord-player/extractor');
+        await player.extractors.loadMulti([SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor]);
         
-        // 3. Cargamos los motores seguros sin riesgo de errores "undefined"
-        await player.extractors.loadMulti(motoresSeguros);
-        
-        // 4. Cargamos de forma segura nuestro motor anti-bloqueos para YouTube
+        // 3. Cargamos la variante de Youtubei para asegurar la EXTRACCIÓN de audio
         const youtubei = require("discord-player-youtubei");
         const extractorSeguro = youtubei.YoutubeiExtractor || youtubei.default || youtubei;
         await player.extractors.register(extractorSeguro, {});
-        
+
         console.log(`✅ ¡Bot conectado como ${client.user.tag}!`);
         console.log('Motores activos:', player.extractors.store.map(e => e.identifier).join(', '));
-        console.log('Esperando comandos (!play, !skip, !stop)...');
+        console.log('Esperando comandos (!play, !skip, !stop, !autoplay)...');
     } catch (error) {
         console.error("❌ Error al cargar los motores de audio:", error);
     }
@@ -75,7 +58,7 @@ client.once('ready', async () => {
 // 5. Manejador de comandos
 client.on('messageCreate', async (message) => {
     console.log(`[DEBUG] Mensaje detectado: ${message.content}`);
-    
+
     if (message.author.bot || !message.guild) return;
     if (!message.content.startsWith('!')) return;
 
@@ -86,7 +69,7 @@ client.on('messageCreate', async (message) => {
         let query = args.join(' ');
         if (!query) return message.reply('❌ Por favor, escribe el nombre de una canción o un enlace.');
 
-        // Limpieza automática de rastreadores y forzado de "www." para evitar errores N/A
+        // Limpieza automática de "Share Trackers" y forzado de "www." para enlaces de YouTube
         if (query.includes('youtube.com') || query.includes('youtu.be')) {
             query = query.split('&si=')[0].split('?si=')[0];
             if (query.startsWith('https://youtube.com')) {
@@ -100,17 +83,14 @@ client.on('messageCreate', async (message) => {
         const searchMessage = await message.reply(`🔍 Buscando \`${query}\`...`);
 
         try {
-            // Ejecutamos la búsqueda y extraemos tanto la primera pista como el resultado completo
             const { track, searchResult } = await player.play(channel, query, {
                 nodeOptions: { metadata: message }
             });
 
-            // Si el bot detecta que el enlace es una playlist completa
             if (searchResult.hasPlaylist()) {
                 return searchMessage.edit(`🎶 Playlist **${searchResult.playlist.title}** añadida con **${searchResult.tracks.length}** canciones a la cola.`);
             }
 
-            // Si es solo una canción individual
             return searchMessage.edit(`🎶 **${track.title}** añadida a la cola.`);
         } catch (e) {
             console.error(e);
