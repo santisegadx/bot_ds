@@ -30,9 +30,16 @@ const client = new Client({
 // 2. Inicializar el reproductor
 const player = new Player(client, {
     ytdlOptions: {
-        quality: 'highestaudio', // Solo audio, nunca descargar el video completo
-        highWaterMark: 1 << 25   // Aumentar el buffer a ~32MB para evitar cortes en la nube
-    }
+        quality: 'highestaudio',
+        highWaterMark: 1 << 25,
+        requestOptions: {
+            headers: {
+                cookie: "" // Ayuda a evadir bloqueos básicos
+            }
+        }
+    },
+    // Le inyectamos el motor clásico y confiable de Distube como puente
+    bridgeProvider: require('@discord-player/extractor').BridgeProvider
 });
 
 // 3. Eventos del reproductor

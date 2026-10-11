@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@discord-player/extractor": "^7.2.0",
+    "@distube/ytdl-core": "^4.16.12",
     "@snazzah/davey": "^0.1.12",
     "discord-api-types": "^0.38.56",
     "discord-player": "^7.2.0",
