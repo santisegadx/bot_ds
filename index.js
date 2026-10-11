@@ -1,8 +1,25 @@
 require('dotenv').config();
+const express = require('express');
 const { Client, GatewayIntentBits } = require('discord.js');
 const { Player } = require('discord-player');
 
+// ==========================================
+// 0. Servidor Web para Render (Keep-Alive)
+// ==========================================
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+    res.send('🎵 Bot de música activo y funcionando 24/7');
+});
+
+app.listen(PORT, () => {
+    console.log(`🌐 Servidor HTTP escuchando en el puerto ${PORT}`);
+});
+
+// ==========================================
 // 1. Inicializar el cliente de Discord
+// ==========================================
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
@@ -74,17 +91,14 @@ client.on('messageCreate', async (message) => {
         const searchMessage = await message.reply(`🔍 Buscando \`${query}\`...`);
 
         try {
-            // Extraemos también "searchResult" para saber exactamente qué encontró el bot
             const { track, searchResult } = await player.play(channel, query, {
                 nodeOptions: { metadata: message }
             });
 
-            // Verificamos si el resultado incluye una playlist
             if (searchResult.hasPlaylist()) {
                 return searchMessage.edit(`🎶 Playlist **${searchResult.playlist.title}** añadida con **${searchResult.tracks.length}** canciones a la cola.`);
             }
 
-            // Si es solo una canción individual
             return searchMessage.edit(`🎶 **${track.title}** añadida a la cola.`);
         } catch (e) {
             console.error(e);
@@ -100,19 +114,17 @@ client.on('messageCreate', async (message) => {
         return message.reply('⏭️ Canción saltada.');
     }
 
-    // --- NUEVO: Comando AUTOPLAY ---
     if (command === 'autoplay') {
         const queue = player.nodes.get(message.guild);
         if (!queue) return message.reply('❌ Primero debes poner a reproducir al menos una canción (!play).');
 
-        // Alternar entre prendido y apagado
-        const isAutoplay = queue.repeatMode === 3; // El modo 3 es el Autoplay en la librería
+        const isAutoplay = queue.repeatMode === 3;
 
         if (isAutoplay) {
-            queue.setRepeatMode(0); // Apagar
+            queue.setRepeatMode(0);
             return message.reply('🛑 Reproducción automática desactivada.');
         } else {
-            queue.setRepeatMode(3); // Encender Autoplay
+            queue.setRepeatMode(3);
             return message.reply('♾️ Reproducción automática activada. El bot seguirá agregando música relacionada de YouTube.');
         }
     }
