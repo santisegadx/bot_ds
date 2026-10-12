@@ -1,7 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const { Client, GatewayIntentBits, PermissionsBitField } = require('discord.js');
-const { Player, QueryType, QueueRepeatMode, Track, Playlist, Util } = require('discord-player');
+const { Player, QueryType, QueueRepeatMode, Track, Playlist, Util, onBeforeCreateStream } = require('discord-player');
 const { entersState, VoiceConnectionStatus } = require('discord-voip');
 const { YoutubeExtractor, getInnertube } = require('discord-player-youtubei');
 const youtubei_js = require('youtubei.js');
@@ -37,7 +37,7 @@ process.on('uncaughtException', (error) => {
 const origSpotifyValidate = SpotifyExtractor.prototype.validate;
 SpotifyExtractor.prototype.validate = async function (query, type) {
     if (typeof query !== 'string') return false;
-    const isSpotifyUrl = /https?:\/\/(?:open|play)\.spotify\.com\/(?:track|playlist|album)\/[a-zA-Z0-9]+/i.test(query);
+    const isSpotifyUrl = /https?:\/\/(?:open|play)\.spotify\.com\/(?:intl-[a-zA-Z]+\/)?(?:tracks?|playlist|album|artist)\/[a-zA-Z0-9]+/i.test(query);
     if (isSpotifyUrl) return true;
     if (type === QueryType.SPOTIFY_SONG || type === QueryType.SPOTIFY_PLAYLIST || type === QueryType.SPOTIFY_ALBUM) {
         return true;
@@ -47,6 +47,39 @@ SpotifyExtractor.prototype.validate = async function (query, type) {
         return false;
     }
     return origSpotifyValidate.call(this, query, type);
+};
+
+// Instrumentación con logs detallados para SpotifyExtractor
+const origSpotifyStream = SpotifyExtractor.prototype.stream;
+SpotifyExtractor.prototype.stream = async function (track) {
+    console.log(`🎧 [SpotifyExtractor.stream] Solicitando stream para: "${track.title}" (URL: ${track.url})`);
+    try {
+        const result = await origSpotifyStream.call(this, track);
+        console.log(`✅ [SpotifyExtractor.stream] Stream obtenido con éxito para: "${track.title}"`);
+        return result;
+    } catch (err) {
+        console.error(`❌ [SpotifyExtractor.stream ERROR] Falló para "${track.title}":`, err.stack || err.message);
+        throw err;
+    }
+};
+
+// Instrumentación con logs detallados para YoutubeExtractor (puente a YouTube)
+const origYoutubeBridge = YoutubeExtractor.prototype.bridge;
+YoutubeExtractor.prototype.bridge = async function (track) {
+    const bridgeQuery = this.createBridgeQuery ? this.createBridgeQuery(track) : `${track.title} ${track.author}`;
+    console.log(`🌉 [YoutubeExtractor.bridge] Puenteando pista: "${track.title}" con query: "${bridgeQuery}"`);
+    try {
+        const stream = await origYoutubeBridge.call(this, track);
+        if (!stream) {
+            console.warn(`⚠️ [YoutubeExtractor.bridge] Stream devuelto es nulo para: "${bridgeQuery}"`);
+        } else {
+            console.log(`✅ [YoutubeExtractor.bridge] Stream extraído exitosamente para: "${bridgeQuery}"`);
+        }
+        return stream;
+    } catch (err) {
+        console.error(`❌ [YoutubeExtractor.bridge ERROR] Error al puentear "${bridgeQuery}":`, err.stack || err.message);
+        throw err;
+    }
 };
 
 // Parche para YoutubeExtractor: evita que secuestre URLs de Spotify, Apple Music o SoundCloud
@@ -164,6 +197,51 @@ const player = new Player(client, {
     }
 });
 
+// Hook global para puenteo confiable de audio a YouTube
+// Intercepta canciones que provienen de Spotify, Apple Music o fuentes no nativas
+// para buscar y extraer su audio de YouTube con logs claros paso a paso.
+onBeforeCreateStream(async (track, queryType, queue) => {
+    console.log(`🎵 [onBeforeCreateStream] Procesando: "${track.title}" (Fuente: ${track.source || 'desconocida'}, QueryType: ${queryType})`);
+    
+    const isExternalSource = track.source === 'spotify' || 
+                             track.source === 'apple_music' || 
+                             track.url?.includes('spotify.com') || 
+                             track.url?.includes('apple.com');
+
+    if (isExternalSource) {
+        const searchQuery = `${track.title} ${track.author || ''}`.trim();
+        console.log(`🌉 [Audio Bridge] Buscando alternativa en YouTube para: "${searchQuery}"`);
+
+        try {
+            const ytExt = player.extractors.store.get('com.retrouser955.discord-player.discord-player-youtubei');
+            if (!ytExt) {
+                console.error('❌ [Audio Bridge ERROR] Motor de YouTube no disponible en extractores.');
+                return null;
+            }
+
+            const searchRes = await player.search(searchQuery, { searchEngine: QueryType.YOUTUBE_SEARCH });
+            if (!searchRes || searchRes.tracks.length === 0) {
+                console.warn(`⚠️ [Audio Bridge] YouTube no devolvió resultados para: "${searchQuery}"`);
+                return null;
+            }
+
+            const ytTrack = searchRes.tracks[0];
+            console.log(`🎯 [Audio Bridge] Encontrado en YouTube: "${ytTrack.title}" (${ytTrack.url})`);
+
+            const stream = await ytExt.stream(ytTrack);
+            if (stream) {
+                console.log(`✅ [Audio Bridge] ¡Stream extraído con éxito para "${track.title}"!`);
+                return stream;
+            }
+
+            console.warn(`⚠️ [Audio Bridge] ytExt.stream devolvió un stream nulo para "${ytTrack.title}"`);
+        } catch (bridgeErr) {
+            console.error(`❌ [Audio Bridge ERROR] Falló al puentear "${searchQuery}":`, bridgeErr.stack || bridgeErr.message);
+        }
+    }
+    return null;
+});
+
 // Almacenamiento en memoria de las canciones pendientes de playlists por servidor
 // Estructura: Map<guildId, { title: string, tracks: Track[], totalCount: number, channel: GuildTextChannel }>
 const guildPlaylists = new Map();
@@ -198,11 +276,24 @@ player.events.on('playerStart', (queue, track) => {
     feedNextPlaylistTrack(queue);
 });
 
+// Listeners de depuración profunda (capturan errores internos de YouTube y extractores en Render)
+player.on('debug', (message) => {
+    if (message.includes('YouTube') || message.includes('Extractor') || message.includes('stream') || message.includes('Stream') || message.includes('Failed') || message.includes('Error') || message.includes('Bridge')) {
+        console.log(`🛠️ [Player Debug] ${message}`);
+    }
+});
+
+player.events.on('debug', (queue, message) => {
+    if (message.includes('stream') || message.includes('Stream') || message.includes('Failed') || message.includes('extract') || message.includes('fallback') || message.includes('Bridge')) {
+        console.log(`🛠️ [Queue Debug ${queue.guild.id}] ${message}`);
+    }
+});
+
 player.events.on('playerError', (queue, error, track) => {
-    console.error(`❌ [Error de audio en ${queue.guild.id}] ${track?.title || 'Pista'}: ${error.message}`);
+    console.error(`❌ [Error de audio en ${queue.guild.id}] ${track?.title || 'Pista'}:`, error.stack || error.message || error);
     const channel = queue.metadata?.channel;
     if (channel) {
-        channel.send(`⚠️ No se pudo reproducir **${track?.title || 'la pista'}**: ${error.message}`).catch(() => {});
+        channel.send(`⚠️ No se pudo reproducir **${formatTitle(track?.title || 'la pista')}**: ${error.message}`).catch(() => {});
     }
 
     // Si aún quedan pistas en la playlist pendiente, aseguramos que se preparen
@@ -218,7 +309,7 @@ player.events.on('playerFinish', (queue, track) => {
 });
 
 player.events.on('error', (queue, error) => {
-    console.error(`❌ [Error en ${queue.guild.id}]: ${error.message}`);
+    console.error(`❌ [Error de cola en ${queue.guild.id}]:`, error.stack || error.message || error);
 });
 
 player.events.on('emptyQueue', (queue) => {
