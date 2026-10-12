@@ -190,10 +190,10 @@ function feedNextPlaylistTrack(queue, targetSize = 2) {
 // 3. Eventos del Reproductor
 // ==========================================
 player.events.on('playerStart', (queue, track) => {
+    if (!track || !track.title) return;
     console.log(`▶️ [${queue.guild.name}] Reproduciendo: ${track.title}`);
 
-    // Cuando la 2da canción empieza a reproducirse (o la 3ra, etc.),
-    // procesamos automáticamente la siguiente de la playlist para que esté lista
+    // Cuando la pista empieza a reproducirse, procesamos la siguiente de la playlist
     feedNextPlaylistTrack(queue);
 });
 
@@ -201,14 +201,11 @@ player.events.on('playerError', (queue, error, track) => {
     console.error(`❌ [Error de audio en ${queue.guild.id}] ${track?.title || 'Pista'}: ${error.message}`);
     const channel = queue.metadata?.channel;
     if (channel) {
-        channel.send(`⚠️ Error al reproducir **${track?.title || 'la pista'}**: ${error.message}`).catch(() => {});
+        channel.send(`⚠️ No se pudo reproducir **${track?.title || 'la pista'}**: ${error.message}`).catch(() => {});
     }
 
-    // Si ocurre un error, avanzamos la siguiente pista para que la música no se quede muda
+    // Si aún quedan pistas en la playlist pendiente, aseguramos que se preparen
     feedNextPlaylistTrack(queue);
-    if (!queue.isPlaying() && queue.tracks.size > 0) {
-        queue.node.play().catch(console.error);
-    }
 });
 
 player.events.on('error', (queue, error) => {
