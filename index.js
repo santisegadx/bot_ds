@@ -218,7 +218,7 @@ player.events.on('emptyQueue', (queue) => {
     if (fed) {
         setImmediate(() => {
             if (!queue.isPlaying() && queue.tracks.size > 0) {
-                queue.node.play().catch(console.error);
+                queue.node.play(null, { queue: false }).catch(console.error);
             }
         });
         return;
@@ -294,6 +294,12 @@ function cleanQuery(query) {
     return trimmed;
 }
 
+function formatTitle(title) {
+    if (!title) return 'Canción';
+    // Remueve asteriscos o caracteres markdown conflictivos para que Discord no rompa el formato en negrita
+    return title.replace(/[*_`~]/g, '').trim();
+}
+
 // ==========================================
 // 6. Manejador de Comandos
 // ==========================================
@@ -349,7 +355,11 @@ client.on('messageCreate', async (message) => {
                 bufferingTimeout: 1500
             });
 
-            if (!queue.channel) {
+            const isConnected = queue.connection &&
+                queue.connection.state.status !== 'disconnected' &&
+                queue.connection.state.status !== 'destroyed';
+
+            if (!isConnected || !queue.channel || queue.channel.id !== voiceChannel.id) {
                 await queue.connect(voiceChannel);
             }
 
@@ -377,10 +387,10 @@ client.on('messageCreate', async (message) => {
                         channel: message.channel
                     });
 
-                    await queue.node.play();
+                    await queue.node.play(null, { queue: false });
 
                     return searchMessage.edit(
-                        `🎶 Playlist **${playlistTitle}** añadida (**${tracks.length}** canciones)`
+                        `🎶 Playlist **${formatTitle(playlistTitle)}** añadida (**${tracks.length}** canciones)`
                     );
                 } else {
                     // Si ya se está reproduciendo música, sumamos la playlist a la lista de espera pendiente
@@ -401,19 +411,20 @@ client.on('messageCreate', async (message) => {
                     feedNextPlaylistTrack(queue);
 
                     return searchMessage.edit(
-                        `🎶 Playlist **${playlistTitle}** añadida (**${tracks.length}** canciones)`
+                        `🎶 Playlist **${formatTitle(playlistTitle)}** añadida (**${tracks.length}** canciones)`
                     );
                 }
             } else {
                 // Canción individual
                 const track = searchResult.tracks[0];
-                queue.addTrack(track);
 
                 if (!queue.isPlaying()) {
-                    await queue.node.play();
+                    await queue.node.play(track, { queue: false });
+                    return searchMessage.edit(`🎶 Reproduciendo ahora: **${formatTitle(track.title)}**`);
+                } else {
+                    queue.addTrack(track);
+                    return searchMessage.edit(`🎶 **${formatTitle(track.title)}** añadida a la cola.`);
                 }
-
-                return searchMessage.edit(`🎶 **${track.title}** añadida a la cola.`);
             }
         } catch (error) {
             console.error('❌ Error en comando !play:', error);
@@ -435,7 +446,7 @@ client.on('messageCreate', async (message) => {
         feedNextPlaylistTrack(queue, 2);
 
         queue.node.skip();
-        return message.reply(`⏭️ Se saltó: **${currentTitle}**.`);
+        return message.reply(`⏭️ Se saltó: **${formatTitle(currentTitle)}**.`);
     }
 
     // ------------------------------------------
@@ -451,17 +462,17 @@ client.on('messageCreate', async (message) => {
         const upcoming = queue.tracks.toArray();
         const pending = guildPlaylists.get(message.guild.id);
 
-        let response = `🎵 **Reproduciendo ahora:**\n▶️ **${current?.title}** (${current?.duration})\n\n`;
+        let response = `🎵 **Reproduciendo ahora:**\n▶️ **${formatTitle(current?.title)}** (${current?.duration})\n\n`;
 
         if (upcoming.length > 0) {
             response += `📋 **Siguiente en cola lista:**\n`;
             upcoming.forEach((t, i) => {
-                response += `${i + 1}. **${t.title}** (${t.duration})\n`;
+                response += `${i + 1}. **${formatTitle(t.title)}** (${t.duration})\n`;
             });
         }
 
         if (pending && pending.tracks.length > 0) {
-            response += `\n📦 **Playlist en espera (Render mode):** ${pending.tracks.length} canciones pendientes por procesar consecutivamente de **${pending.title}**.`;
+            response += `\n📦 **Playlist en espera (Render mode):** ${pending.tracks.length} canciones pendientes por procesar consecutivamente de **${formatTitle(pending.title)}**.`;
         }
 
         return message.reply(response);
