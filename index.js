@@ -2,6 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const { Client, GatewayIntentBits, PermissionsBitField } = require('discord.js');
 const { Player, QueryType, QueueRepeatMode, Track, Playlist, Util } = require('discord-player');
+const { entersState, VoiceConnectionStatus } = require('discord-voip');
 const { YoutubeExtractor, getInnertube } = require('discord-player-youtubei');
 const youtubei_js = require('youtubei.js');
 const { SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor } = require('@discord-player/extractor');
@@ -208,8 +209,16 @@ player.events.on('playerError', (queue, error, track) => {
     feedNextPlaylistTrack(queue);
 });
 
+player.events.on('playerSkip', (queue, track, reason, description) => {
+    console.warn(`⏭️ [Salto en ${queue.guild.name}] ${track?.title || 'Pista'} saltada. Razón: ${reason} - ${description}`);
+});
+
+player.events.on('playerFinish', (queue, track) => {
+    console.log(`⏹️ [${queue.guild.name}] Terminó de reproducir: ${track?.title || 'Pista'}`);
+});
+
 player.events.on('error', (queue, error) => {
-    console.error(`❌ [Error de conexión en ${queue.guild.id}]: ${error.message}`);
+    console.error(`❌ [Error en ${queue.guild.id}]: ${error.message}`);
 });
 
 player.events.on('emptyQueue', (queue) => {
@@ -355,12 +364,16 @@ client.on('messageCreate', async (message) => {
                 bufferingTimeout: 1500
             });
 
-            const isConnected = queue.connection &&
-                queue.connection.state.status !== 'disconnected' &&
-                queue.connection.state.status !== 'destroyed';
-
-            if (!isConnected || !queue.channel || queue.channel.id !== voiceChannel.id) {
-                await queue.connect(voiceChannel);
+            try {
+                if (!queue.channel || queue.channel.id !== voiceChannel.id || !queue.connection) {
+                    await queue.connect(voiceChannel);
+                }
+                if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Ready) {
+                    await entersState(queue.connection, VoiceConnectionStatus.Ready, 20000);
+                }
+            } catch (connErr) {
+                console.error('❌ Error conectando a canal de voz:', connErr);
+                return searchMessage.edit(`❌ No se pudo conectar al canal de voz: ${connErr.message}`);
             }
 
             const isPlaylist = searchResult.hasPlaylist() && searchResult.tracks.length > 1;
@@ -417,12 +430,14 @@ client.on('messageCreate', async (message) => {
             } else {
                 // Canción individual
                 const track = searchResult.tracks[0];
+                const wasPlaying = queue.isPlaying();
 
-                if (!queue.isPlaying()) {
-                    await queue.node.play(track, { queue: false });
+                queue.addTrack(track);
+
+                if (!wasPlaying) {
+                    await queue.node.play(null, { queue: false });
                     return searchMessage.edit(`🎶 Reproduciendo ahora: **${formatTitle(track.title)}**`);
                 } else {
-                    queue.addTrack(track);
                     return searchMessage.edit(`🎶 **${formatTitle(track.title)}** añadida a la cola.`);
                 }
             }
