@@ -278,14 +278,16 @@ player.events.on('playerStart', (queue, track) => {
 
 // Listeners de depuración profunda (capturan errores internos de YouTube y extractores en Render)
 player.on('debug', (message) => {
-    if (message.includes('YouTube') || message.includes('Extractor') || message.includes('stream') || message.includes('Stream') || message.includes('Failed') || message.includes('Error') || message.includes('Bridge')) {
-        console.log(`🛠️ [Player Debug] ${message}`);
+    const msgStr = typeof message === 'string' ? message : (message?.stack || message?.message || String(message));
+    if (msgStr.includes('YouTube') || msgStr.includes('Extractor') || msgStr.includes('stream') || msgStr.includes('Stream') || msgStr.includes('Failed') || msgStr.includes('Error') || msgStr.includes('Bridge')) {
+        console.log(`🛠️ [Player Debug] ${msgStr}`);
     }
 });
 
 player.events.on('debug', (queue, message) => {
-    if (message.includes('stream') || message.includes('Stream') || message.includes('Failed') || message.includes('extract') || message.includes('fallback') || message.includes('Bridge')) {
-        console.log(`🛠️ [Queue Debug ${queue.guild.id}] ${message}`);
+    const msgStr = typeof message === 'string' ? message : (message?.stack || message?.message || String(message));
+    if (msgStr.includes('stream') || msgStr.includes('Stream') || msgStr.includes('Failed') || msgStr.includes('extract') || msgStr.includes('fallback') || msgStr.includes('Bridge')) {
+        console.log(`🛠️ [Queue Debug ${queue.guild.id}] ${msgStr}`);
     }
 });
 
@@ -350,7 +352,11 @@ client.once('clientReady', async () => {
 
     try {
         // 1. Cargamos el extractor de YouTubei PRIMERO como motor principal de streaming y puente de audio
-        const ytOptions = {};
+        const ytOptions = {
+            downloads: {
+                trialOrder: ['adaptive', 'sabr']
+            }
+        };
         if (process.env.YOUTUBE_COOKIE) {
             ytOptions.cookie = process.env.YOUTUBE_COOKIE;
         }
