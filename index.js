@@ -16,8 +16,8 @@ app.get('/', (req, res) => {
     res.send('🎵 Bot de música activo y funcionando 24/7 en Render');
 });
 
-app.listen(PORT, () => {
-    console.log(`🌐 Servidor HTTP escuchando en el puerto ${PORT}`);
+app.listen(PORT, '0.0.0.0', () => {
+    console.log(`🌐 Servidor HTTP escuchando en 0.0.0.0:${PORT}`);
 });
 
 // Prevención de caídas globales en Render por promesas no capturadas o errores de red
@@ -167,22 +167,23 @@ const player = new Player(client, {
 // Estructura: Map<guildId, { title: string, tracks: Track[], totalCount: number, channel: GuildTextChannel }>
 const guildPlaylists = new Map();
 
-// Función auxiliar para alimentar la siguiente canción de la playlist a la cola
-function feedNextPlaylistTrack(queue) {
+// Función auxiliar para alimentar las siguientes canciones de la playlist a la cola
+function feedNextPlaylistTrack(queue, targetSize = 2) {
     const pending = guildPlaylists.get(queue.guild.id);
     if (!pending || !pending.tracks || pending.tracks.length === 0) return false;
 
-    // Solo cargamos la siguiente si la cola de espera tiene menos de 1 canción
-    // Esto garantiza la ventana de exactamente 2 canciones: la actual sonando + la siguiente lista
-    if (queue.tracks.size < 1) {
+    let addedAny = false;
+    // Mantenemos una reserva de 2 canciones listas en la cola
+    // Así, si el usuario hace !skip o una pista termina, siempre hay otra lista de inmediato
+    while (queue.tracks.size < targetSize && pending.tracks.length > 0) {
         const nextTrack = pending.tracks.shift();
         if (nextTrack) {
             queue.addTrack(nextTrack);
             console.log(`[Playlist ${queue.guild.id}] Preparada: "${nextTrack.title}". Pendientes en lista: ${pending.tracks.length}`);
-            return true;
+            addedAny = true;
         }
     }
-    return false;
+    return addedAny;
 }
 
 // ==========================================
@@ -203,12 +204,10 @@ player.events.on('playerError', (queue, error, track) => {
         channel.send(`⚠️ Error al reproducir **${track?.title || 'la pista'}**: ${error.message}`).catch(() => {});
     }
 
-    // Si la cola se quedó vacía por un error en la pista actual, intentamos avanzar la siguiente
-    if (queue.tracks.size === 0) {
-        const fed = feedNextPlaylistTrack(queue);
-        if (fed) {
-            queue.node.play().catch(console.error);
-        }
+    // Si ocurre un error, avanzamos la siguiente pista para que la música no se quede muda
+    feedNextPlaylistTrack(queue);
+    if (!queue.isPlaying() && queue.tracks.size > 0) {
+        queue.node.play().catch(console.error);
     }
 });
 
@@ -218,9 +217,13 @@ player.events.on('error', (queue, error) => {
 
 player.events.on('emptyQueue', (queue) => {
     // Si la cola termina pero quedan pistas en la playlist, alimentamos la siguiente
-    const fed = feedNextPlaylistTrack(queue);
+    const fed = feedNextPlaylistTrack(queue, 2);
     if (fed) {
-        queue.node.play().catch(console.error);
+        setImmediate(() => {
+            if (!queue.isPlaying() && queue.tracks.size > 0) {
+                queue.node.play().catch(console.error);
+            }
+        });
         return;
     }
 
@@ -344,9 +347,9 @@ client.on('messageCreate', async (message) => {
                 selfDeaf: true,
                 volume: 80,
                 leaveOnEmpty: true,
-                leaveOnEmptyCooldown: 10000, // 10 segundos: se apaga/desconecta si todos salen
-                leaveOnEnd: true,
-                leaveOnEndCooldown: 30000
+                leaveOnEmptyCooldown: 10000, // 10 segundos: se apaga/desconecta si todos salen del canal
+                leaveOnEnd: false, // NO desconectar por fin de canción para evitar cierres prematuros en Render
+                bufferingTimeout: 1500
             });
 
             if (!queue.channel) {
@@ -363,14 +366,13 @@ client.on('messageCreate', async (message) => {
                 const isCurrentlyPlaying = queue.isPlaying();
 
                 if (!isCurrentlyPlaying) {
-                    // Modo inicial: Cargar exactamente 2 canciones (la 1ra y la 2da)
+                    // Modo inicial: Cargar pista actual + 2 de reserva en cola
                     queue.addTrack(tracks[0]);
-                    if (tracks[1]) {
-                        queue.addTrack(tracks[1]);
-                    }
+                    if (tracks[1]) queue.addTrack(tracks[1]);
+                    if (tracks[2]) queue.addTrack(tracks[2]);
 
-                    // Las canciones restantes (desde la 3ra en adelante) quedan pendientes en memoria
-                    const pendingTracks = tracks.slice(2);
+                    // Las canciones restantes quedan pendientes en memoria
+                    const pendingTracks = tracks.slice(3);
                     guildPlaylists.set(message.guild.id, {
                         title: playlistTitle,
                         tracks: pendingTracks,
@@ -427,11 +429,14 @@ client.on('messageCreate', async (message) => {
     // ------------------------------------------
     if (command === 'skip') {
         const queue = player.nodes.get(message.guild);
-        if (!queue || !queue.isPlaying()) {
+        if (!queue || (!queue.isPlaying() && !queue.currentTrack)) {
             return message.reply('❌ No hay ninguna canción reproduciéndose ahora mismo.');
         }
 
         const currentTitle = queue.currentTrack?.title || 'Canción actual';
+        // Aseguramos que haya pistas en la cola antes de saltar
+        feedNextPlaylistTrack(queue, 2);
+
         queue.node.skip();
         return message.reply(`⏭️ Se saltó: **${currentTitle}**.`);
     }
