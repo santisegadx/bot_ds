@@ -5,7 +5,7 @@ const { Player, QueryType, QueueRepeatMode, Track, Playlist, Util } = require('d
 const { entersState, VoiceConnectionStatus } = require('discord-voip');
 const { YoutubeExtractor, getInnertube } = require('discord-player-youtubei');
 const youtubei_js = require('youtubei.js');
-const { SpotifyExtractor, AppleMusicExtractor, SoundCloudExtractor } = require('@discord-player/extractor');
+const { SpotifyExtractor, AppleMusicExtractor } = require('@discord-player/extractor');
 
 // ==========================================
 // 0. Servidor Web para Render (Keep-Alive)
@@ -258,15 +258,15 @@ client.once('clientReady', async () => {
     console.log('🔄 Registrando motores de audio...');
 
     try {
-        // 1. Cargamos Spotify, SoundCloud y AppleMusic primero
-        await player.extractors.loadMulti([SpotifyExtractor, SoundCloudExtractor, AppleMusicExtractor]);
-
-        // 2. Cargamos el extractor de YouTubei con soporte para cookies
+        // 1. Cargamos el extractor de YouTubei PRIMERO como motor principal de streaming y puente de audio
         const ytOptions = {};
         if (process.env.YOUTUBE_COOKIE) {
             ytOptions.cookie = process.env.YOUTUBE_COOKIE;
         }
         await player.extractors.register(YoutubeExtractor, ytOptions);
+
+        // 2. Cargamos Spotify y AppleMusic (que se puentean directamente a través de YouTube sin depender de SoundCloud)
+        await player.extractors.loadMulti([SpotifyExtractor, AppleMusicExtractor]);
 
         console.log(`✅ ¡Bot conectado como ${client.user.tag}!`);
         console.log('📦 Motores activos:', player.extractors.store.map(e => e.identifier).join(', '));
