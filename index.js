@@ -16,8 +16,6 @@ const PORT = process.env.PORT || 3000;
 let lastLoginError = null;
 let lastDebug = null;
 let lastRateLimit = null;
-let lastRestDebug = null;
-let gatewayProbe = null;
 
 app.get('/', (req, res) => {
     res.send('🎵 Bot de música activo y funcionando 24/7 en Render');
@@ -32,8 +30,6 @@ app.get('/status', (req, res) => {
         lastLoginError,
         lastDebug,
         lastRateLimit,
-        lastRestDebug,
-        gatewayProbe,
         uptime: Math.floor(process.uptime())
     });
 });
@@ -446,10 +442,6 @@ client.on('debug', (info) => {
 client.rest.on('rateLimited', (rateLimitInfo) => {
     lastRateLimit = rateLimitInfo;
     console.warn('⏳ [Discord REST RateLimited]:', JSON.stringify(rateLimitInfo));
-});
-client.rest.on('restDebug', (info) => {
-    lastRestDebug = typeof info === 'string' ? info : String(info);
-    console.log('🌐 [Discord REST Debug]:', lastRestDebug);
 });
 
 // Buffer de streaming optimizado para el plan gratuito de Render (512MB RAM)
@@ -1165,25 +1157,6 @@ function startBot() {
     }
 
     console.log(`🔄 Iniciando sesión en Discord (token detectado, longitud: ${token.length})...`);
-    fetch('https://discord.com/api/v10/gateway/bot', {
-        headers: { Authorization: `Bot ${token}` },
-        signal: AbortSignal.timeout(8000)
-    })
-        .then(async (res) => {
-            const retryAfter = res.headers.get('retry-after');
-            const cfRay = res.headers.get('cf-ray');
-            gatewayProbe = { status: res.status, retryAfter, cfRay };
-            console.log('🔎 [Gateway Probe]:', JSON.stringify(gatewayProbe));
-            if (!res.ok) {
-                const body = await res.text().catch(() => '');
-                console.warn('⚠️ [Gateway Probe Body]:', body.slice(0, 300));
-            }
-        })
-        .catch((err) => {
-            gatewayProbe = { error: err?.message || String(err), code: err?.cause?.code || err?.code || null };
-            console.error('❌ [Gateway Probe Error]:', JSON.stringify(gatewayProbe));
-        });
-
     try {
         return client.login(token)
             .then((res) => {
