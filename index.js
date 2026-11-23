@@ -1198,18 +1198,22 @@ async function startBot(attempt = 1) {
         lastLoginError = errMsg;
         console.error(`❌ Error al iniciar sesión en Discord (intento #${attempt}):`, err?.stack || errMsg);
 
+        let retryDelayMs = Math.min(30000, 5000 * attempt);
         if (errMsg === 'LOGIN_TIMEOUT_25S') {
             const probe = await probeDiscordGateway(token);
             if (probe.status === 429 && probe.retryAfter) {
+                const retryAfterSec = Number(probe.retryAfter);
                 lastLoginError = `Rate limit HTTP 429 de Discord/Cloudflare (Retry-After: ${probe.retryAfter}s)`;
+                if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+                    retryDelayMs = Math.min((retryAfterSec + 2) * 1000, 3600000);
+                }
             }
             try {
                 await client.destroy();
             } catch {}
         }
 
-        const retryDelayMs = Math.min(30000, 5000 * attempt);
-        console.log(`⏳ Reintentando conexión a Discord en ${retryDelayMs / 1000}s...`);
+        console.log(`⏳ Reintentando conexión a Discord en ${Math.round(retryDelayMs / 1000)}s...`);
         const retryTimer = setTimeout(() => {
             startBot(attempt + 1);
         }, retryDelayMs);
