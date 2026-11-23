@@ -14,6 +14,8 @@ const { SpotifyExtractor, AppleMusicExtractor } = require('@discord-player/extra
 const app = express();
 const PORT = process.env.PORT || 3000;
 let lastLoginError = null;
+let lastDebug = null;
+let lastRateLimit = null;
 
 app.get('/', (req, res) => {
     res.send('🎵 Bot de música activo y funcionando 24/7 en Render');
@@ -26,6 +28,8 @@ app.get('/status', (req, res) => {
         wsStatus: client.ws?.status ?? null,
         hasToken: Boolean(process.env.DISCORD_TOKEN),
         lastLoginError,
+        lastDebug,
+        lastRateLimit,
         uptime: Math.floor(process.uptime())
     });
 });
@@ -427,6 +431,17 @@ client.on('shardResume', (shardId, replayedEvents) => {
 });
 client.on('invalidated', () => {
     console.error('❌ [Discord Session Invalidated]: La sesión del bot fue invalidada por Discord.');
+});
+client.on('debug', (info) => {
+    const msg = typeof info === 'string' ? info : String(info);
+    if (!msg.includes('Heartbeat')) {
+        lastDebug = msg;
+        console.log('🐛 [Discord Debug]:', msg);
+    }
+});
+client.rest.on('rateLimited', (rateLimitInfo) => {
+    lastRateLimit = rateLimitInfo;
+    console.warn('⏳ [Discord REST RateLimited]:', JSON.stringify(rateLimitInfo));
 });
 
 // Buffer de streaming optimizado para el plan gratuito de Render (512MB RAM)
