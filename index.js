@@ -1,3 +1,7 @@
+const dns = require('dns');
+if (typeof dns.setDefaultResultOrder === 'function') {
+    dns.setDefaultResultOrder('ipv4first');
+}
 if (require.main === module) {
     require('dotenv').config();
 }
@@ -1147,7 +1151,23 @@ client.on('messageCreate', async (message) => {
 // ==========================================
 // 7. Iniciar Sesión en Discord
 // ==========================================
-function startBot() {
+async function probeDiscordGateway(token) {
+    try {
+        const res = await fetch('https://discord.com/api/v10/gateway/bot', {
+            headers: { Authorization: `Bot ${token}` },
+            signal: AbortSignal.timeout(5000)
+        });
+        const retryAfter = res.headers.get('retry-after');
+        const cfRay = res.headers.get('cf-ray');
+        console.warn(`🔎 [Gateway Probe] HTTP ${res.status} | Retry-After: ${retryAfter || 'N/A'} | CF-Ray: ${cfRay || 'N/A'}`);
+        return { status: res.status, retryAfter };
+    } catch (err) {
+        console.warn(`🔎 [Gateway Probe Error]: ${err?.message || err}`);
+        return { status: null, error: err?.message || String(err) };
+    }
+}
+
+async function startBot(attempt = 1) {
     const rawToken = process.env.DISCORD_TOKEN;
     const token = typeof rawToken === 'string' ? rawToken.trim().replace(/^["']|["']$/g, '') : '';
     if (!token) {
@@ -1156,23 +1176,44 @@ function startBot() {
         return null;
     }
 
-    console.log(`🔄 Iniciando sesión en Discord (token detectado, longitud: ${token.length})...`);
+    if (client.isReady()) return token;
+
+    console.log(`🔄 Iniciando sesión en Discord (intento #${attempt}, token longitud: ${token.length})...`);
+    let loginTimer = null;
     try {
-        return client.login(token)
-            .then((res) => {
-                lastLoginError = null;
-                console.log('📡 Token aceptado por Discord. Esperando evento clientReady...');
-                return res;
-            })
-            .catch((err) => {
-                const msg = err?.stack || err?.message || String(err);
-                lastLoginError = err?.message || String(err);
-                console.error('❌ ERROR CRÍTICO al iniciar sesión en Discord (async):', msg);
-                return null;
-            });
-    } catch (syncErr) {
-        lastLoginError = syncErr?.message || String(syncErr);
-        console.error('❌ ERROR CRÍTICO al iniciar sesión en Discord (sync):', syncErr.stack || syncErr.message || syncErr);
+        const loginPromise = client.login(token);
+        const timeoutPromise = new Promise((_, reject) => {
+            loginTimer = setTimeout(() => reject(new Error('LOGIN_TIMEOUT_25S')), 25000);
+            if (typeof loginTimer.unref === 'function') loginTimer.unref();
+        });
+
+        const res = await Promise.race([loginPromise, timeoutPromise]);
+        clearTimeout(loginTimer);
+        lastLoginError = null;
+        console.log('📡 Token aceptado por Discord. Esperando evento clientReady...');
+        return res;
+    } catch (err) {
+        if (loginTimer) clearTimeout(loginTimer);
+        const errMsg = err?.message || String(err);
+        lastLoginError = errMsg;
+        console.error(`❌ Error al iniciar sesión en Discord (intento #${attempt}):`, err?.stack || errMsg);
+
+        if (errMsg === 'LOGIN_TIMEOUT_25S') {
+            const probe = await probeDiscordGateway(token);
+            if (probe.status === 429 && probe.retryAfter) {
+                lastLoginError = `Rate limit HTTP 429 de Discord/Cloudflare (Retry-After: ${probe.retryAfter}s)`;
+            }
+            try {
+                await client.destroy();
+            } catch {}
+        }
+
+        const retryDelayMs = Math.min(30000, 5000 * attempt);
+        console.log(`⏳ Reintentando conexión a Discord en ${retryDelayMs / 1000}s...`);
+        const retryTimer = setTimeout(() => {
+            startBot(attempt + 1);
+        }, retryDelayMs);
+        if (typeof retryTimer.unref === 'function') retryTimer.unref();
         return null;
     }
 }
