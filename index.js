@@ -6,10 +6,12 @@ if (require.main === module) {
     require('dotenv').config();
 }
 const express = require('express');
+const { Readable } = require('stream');
 const { Client, GatewayIntentBits, PermissionsBitField } = require('discord.js');
 const { Player, QueryType, QueueRepeatMode, Track, Playlist, Util, onBeforeCreateStream } = require('discord-player');
 const { entersState, VoiceConnectionStatus } = require('discord-voip');
 const { YoutubeExtractor, getInnertube } = require('discord-player-youtubei');
+const { createAdaptiveStreamMultiStep } = require('simple-ytdl-core');
 const { SpotifyExtractor, AppleMusicExtractor } = require('@discord-player/extractor');
 
 // ==========================================
@@ -463,6 +465,86 @@ const player = new Player(client, {
     }
 });
 
+function parseCookieString(cookieStr) {
+    if (!cookieStr || typeof cookieStr !== 'string') return [];
+    return cookieStr
+        .split(';')
+        .map((part) => {
+            const idx = part.indexOf('=');
+            if (idx <= 0) return null;
+            const name = part.slice(0, idx).trim();
+            const value = part.slice(idx + 1).trim();
+            return name ? { name, value } : null;
+        })
+        .filter(Boolean);
+}
+
+// Extractor multi-motor para YouTube con diagnóstico detallado por método:
+// 1. Innertube download (VISIONOS)
+// 2. @distube/ytdl-core con YOUTUBE_COOKIE (si está disponible)
+// 3. simple-ytdl-core (adaptive multi-step)
+// 4. Innertube download por defecto
+async function customCreateStream(track, ext) {
+    const videoId = safeExtractYoutubeId(track?.url);
+    if (!videoId) {
+        throw new Error(`No se pudo extraer el ID de YouTube para la URL: ${track?.url}`);
+    }
+    const tube = ext?.innertube || await getInnertube(ext?.options || {});
+
+    // Intento 1: Innertube download directo (VISIONOS)
+    try {
+        const webStream = await tube.download(videoId, {
+            type: 'audio',
+            quality: 'best',
+            client: 'VISIONOS'
+        });
+        if (webStream) {
+            console.log(`✅ [customCreateStream] Stream obtenido vía Innertube VISIONOS para ${videoId}`);
+            return Readable.fromWeb(webStream);
+        }
+    } catch (vErr) {
+        console.warn(`⚠️ [customCreateStream VISIONOS falló para ${videoId}]:`, vErr?.message || vErr);
+    }
+
+    // Intento 2: @distube/ytdl-core (soporta cookies nativas vía createAgent)
+    try {
+        const ytdl = require('@distube/ytdl-core');
+        const cookies = parseCookieString(process.env.YOUTUBE_COOKIE);
+        const agent = cookies.length > 0 ? ytdl.createAgent(cookies) : undefined;
+        const info = await ytdl.getInfo(track.url, agent ? { agent } : {});
+        const stream = ytdl.downloadFromInfo(info, {
+            filter: 'audioonly',
+            quality: 'highestaudio',
+            highWaterMark: 1 << 20
+        });
+        if (stream) {
+            console.log(`✅ [customCreateStream] Stream obtenido vía @distube/ytdl-core para ${videoId}`);
+            return stream;
+        }
+    } catch (yErr) {
+        console.warn(`⚠️ [customCreateStream @distube/ytdl-core falló para ${videoId}]:`, yErr?.message || yErr);
+    }
+
+    // Intento 3: simple-ytdl-core multi-step
+    try {
+        const adaptiveStream = await createAdaptiveStreamMultiStep(tube, videoId);
+        if (adaptiveStream) {
+            console.log(`✅ [customCreateStream] Stream obtenido vía simple-ytdl-core para ${videoId}`);
+            return adaptiveStream;
+        }
+    } catch (aErr) {
+        console.warn(`⚠️ [customCreateStream simple-ytdl-core falló para ${videoId}]:`, aErr?.message || aErr);
+    }
+
+    // Intento 4: Innertube download por defecto
+    const defaultWebStream = await tube.download(videoId, {
+        type: 'audio',
+        quality: 'best'
+    });
+    console.log(`✅ [customCreateStream] Stream obtenido vía Innertube default para ${videoId}`);
+    return Readable.fromWeb(defaultWebStream);
+}
+
 // Hook global para puenteo confiable de audio a YouTube
 // Intercepta canciones que provienen de Spotify, Apple Music o fuentes no nativas
 // para buscar y extraer su audio de YouTube con logs claros paso a paso.
@@ -630,6 +712,7 @@ client.once('clientReady', async () => {
     try {
         // 1. Cargamos el extractor de YouTubei PRIMERO como motor principal de streaming y puente de audio
         const ytOptions = {
+            createStream: customCreateStream,
             downloads: {
                 trialOrder: ['adaptive', 'sabr']
             }
