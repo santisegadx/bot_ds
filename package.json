@@ -4,7 +4,9 @@
   "description": "Bot de Discord para música",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test test/index.test.js",
+    "lint": "eslint --no-eslintrc --parser-options ecmaVersion:2020 --env node,es6 --rule 'no-undef: error' --rule 'no-unused-vars: warn' index.js test/index.test.js"
   },
   "dependencies": {
     "@discord-player/extractor": "^7.2.0",

@@ -1,10 +1,11 @@
-require('dotenv').config();
+if (require.main === module) {
+    require('dotenv').config();
+}
 const express = require('express');
 const { Client, GatewayIntentBits, PermissionsBitField } = require('discord.js');
 const { Player, QueryType, QueueRepeatMode, Track, Playlist, Util, onBeforeCreateStream } = require('discord-player');
 const { entersState, VoiceConnectionStatus } = require('discord-voip');
 const { YoutubeExtractor, getInnertube } = require('discord-player-youtubei');
-const youtubei_js = require('youtubei.js');
 const { SpotifyExtractor, AppleMusicExtractor } = require('@discord-player/extractor');
 
 // ==========================================
@@ -17,28 +18,64 @@ app.get('/', (req, res) => {
     res.send('🎵 Bot de música activo y funcionando 24/7 en Render');
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🌐 Servidor HTTP escuchando en 0.0.0.0:${PORT}`);
-});
+function startServer() {
+    return app.listen(PORT, '0.0.0.0', () => {
+        console.log(`🌐 Servidor HTTP escuchando en 0.0.0.0:${PORT}`);
+    });
+}
 
-// Prevención de caídas globales en Render por promesas no capturadas o errores de red
-process.on('unhandledRejection', (reason) => {
-    console.error('⚠️ [Unhandled Rejection]:', reason);
-});
-process.on('uncaughtException', (error) => {
-    console.error('❌ [Uncaught Exception]:', error);
-});
+function registerProcessErrorHandlers() {
+    // Prevención de caídas globales en Render por promesas no capturadas o errores de red
+    process.on('unhandledRejection', (reason) => {
+        console.error('⚠️ [Unhandled Rejection]:', reason);
+    });
+    process.on('uncaughtException', (error) => {
+        console.error('❌ [Uncaught Exception]:', error);
+    });
+}
+
+if (require.main === module) {
+    startServer();
+    registerProcessErrorHandlers();
+}
 
 // ==========================================
 // 1. Corrección y calibración de Extractores
 // ==========================================
+function safeGetHostname(query) {
+    if (typeof query !== 'string') return '';
+    try {
+        const parsed = new URL(query.trim());
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        return (parsed.hostname || '').toLowerCase();
+    } catch {
+        return '';
+    }
+}
+
 // Parche para SpotifyExtractor: asegura el reconocimiento de URLs de Spotify y
 // no intercepta búsquedas generales por texto cuando no hay credenciales API.
 const origSpotifyValidate = SpotifyExtractor.prototype.validate;
 SpotifyExtractor.prototype.validate = async function (query, type) {
     if (typeof query !== 'string') return false;
-    const isSpotifyUrl = /https?:\/\/(?:open|play)\.spotify\.com\/(?:intl-[a-zA-Z]+\/)?(?:tracks?|playlist|album|artist)\/[a-zA-Z0-9]+/i.test(query);
-    if (isSpotifyUrl) return true;
+    const host = safeGetHostname(query);
+    if (host === 'open.spotify.com' || host === 'play.spotify.com') {
+        try {
+            const parsed = new URL(query.trim());
+            if (/^\/(?:intl-[a-zA-Z]+\/)?(?:tracks?|playlist|album|artist)\/[a-zA-Z0-9]+/i.test(parsed.pathname)) {
+                return true;
+            }
+        } catch {}
+    }
+    if (
+        host === 'music.apple.com' ||
+        host === 'apple.com' ||
+        host === 'soundcloud.com' ||
+        host === 'm.soundcloud.com' ||
+        host === 'on.soundcloud.com'
+    ) {
+        return false;
+    }
     if (type === QueryType.SPOTIFY_SONG || type === QueryType.SPOTIFY_PLAYLIST || type === QueryType.SPOTIFY_ALBUM) {
         return true;
     }
@@ -63,13 +100,86 @@ SpotifyExtractor.prototype.stream = async function (track) {
     }
 };
 
-// Instrumentación con logs detallados para YoutubeExtractor (puente a YouTube)
-const origYoutubeBridge = YoutubeExtractor.prototype.bridge;
+// Fallback de Autoplay para SpotifyExtractor: delega a YoutubeExtractor si no hay recomendaciones nativas (Bug #2)
+const origSpotifyGetRelated = SpotifyExtractor.prototype.getRelatedTracks;
+SpotifyExtractor.prototype.getRelatedTracks = async function (track, history) {
+    try {
+        const res = await origSpotifyGetRelated.call(this, track, history);
+        if (res?.tracks?.length > 0) return res;
+    } catch (err) {
+        console.warn('⚠️ [SpotifyExtractor.getRelatedTracks Fallback]:', err?.message || err);
+    }
+    const ytExt = this.context?.player?.extractors?.store?.get(YoutubeExtractor.identifier)
+        || player?.extractors?.store?.get(YoutubeExtractor.identifier);
+    if (ytExt && typeof ytExt.getRelatedTracks === 'function') {
+        return ytExt.getRelatedTracks(track, history);
+    }
+    return typeof this.createResponse === 'function' ? this.createResponse() : { playlist: null, tracks: [] };
+};
+
+// Parche para AppleMusicExtractor: restringe a URLs/tipos de Apple Music y evita que intercepte AUTO/AUTO_SEARCH (Bug #4)
+const origAppleValidate = AppleMusicExtractor.prototype.validate;
+AppleMusicExtractor.prototype.validate = async function (query, type) {
+    if (typeof query !== 'string') return false;
+    const host = safeGetHostname(query);
+    if (host === 'music.apple.com' || host === 'apple.com') {
+        try {
+            const parsed = new URL(query.trim());
+            if (parsed.pathname && parsed.pathname.length > 1) {
+                return true;
+            }
+        } catch {}
+    }
+    if (
+        type === QueryType.APPLE_MUSIC_SONG ||
+        type === QueryType.APPLE_MUSIC_ALBUM ||
+        type === QueryType.APPLE_MUSIC_PLAYLIST ||
+        type === QueryType.APPLE_MUSIC_SEARCH
+    ) {
+        return true;
+    }
+    if (type === QueryType.AUTO || type === QueryType.AUTO_SEARCH) {
+        return false;
+    }
+    return origAppleValidate.call(this, query, type);
+};
+
+// Fallback de Autoplay para AppleMusicExtractor: delega a YoutubeExtractor si no hay recomendaciones nativas (Bug #2)
+const origAppleGetRelated = AppleMusicExtractor.prototype.getRelatedTracks;
+AppleMusicExtractor.prototype.getRelatedTracks = async function (track, history) {
+    try {
+        const res = await origAppleGetRelated.call(this, track, history);
+        if (res?.tracks?.length > 0) return res;
+    } catch (err) {
+        console.warn('⚠️ [AppleMusicExtractor.getRelatedTracks Fallback]:', err?.message || err);
+    }
+    const ytExt = this.context?.player?.extractors?.store?.get(YoutubeExtractor.identifier)
+        || player?.extractors?.store?.get(YoutubeExtractor.identifier);
+    if (ytExt && typeof ytExt.getRelatedTracks === 'function') {
+        return ytExt.getRelatedTracks(track, history);
+    }
+    return typeof this.createResponse === 'function' ? this.createResponse() : { playlist: null, tracks: [] };
+};
+
+// Instrumentación con resolución explícita para YoutubeExtractor (puente a YouTube asignando bridgedTrack) (Bug #2)
 YoutubeExtractor.prototype.bridge = async function (track) {
-    const bridgeQuery = this.createBridgeQuery ? this.createBridgeQuery(track) : `${track.title} ${track.author}`;
+    const bridgeQuery = typeof this.createBridgeQuery === 'function'
+        ? this.createBridgeQuery(track)
+        : `${track.title} ${track.author || ''}`.trim();
     console.log(`🌉 [YoutubeExtractor.bridge] Puenteando pista: "${track.title}" con query: "${bridgeQuery}"`);
     try {
-        const stream = await origYoutubeBridge.call(this, track);
+        const res = await this.handle(bridgeQuery, {
+            type: QueryType.YOUTUBE_SEARCH,
+            requestedBy: track.requestedBy
+        });
+        const ytTrack = res?.tracks?.[0];
+        if (!ytTrack) {
+            console.warn(`⚠️ [YoutubeExtractor.bridge] No se encontró resultado en YouTube para: "${bridgeQuery}"`);
+            return null;
+        }
+        track.bridgedTrack = ytTrack;
+        track.bridgedExtractor = this;
+        const stream = await this.stream(ytTrack);
         if (!stream) {
             console.warn(`⚠️ [YoutubeExtractor.bridge] Stream devuelto es nulo para: "${bridgeQuery}"`);
         } else {
@@ -82,14 +192,115 @@ YoutubeExtractor.prototype.bridge = async function (track) {
     }
 };
 
+// Helper seguro para extraer ID de YouTube sin lanzar excepción en URLs de Spotify/Apple (Bug #3)
+function safeExtractYoutubeId(url) {
+    if (!url || typeof url !== 'string') return null;
+    try {
+        const parsed = new URL(url);
+        const host = (parsed.hostname || '').toLowerCase();
+        if (host === 'youtu.be' || host.endsWith('.youtu.be')) {
+            return parsed.pathname.slice(1).split('/')[0] || null;
+        }
+        if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+            if (parsed.pathname.startsWith('/shorts/')) {
+                return parsed.pathname.split('/shorts/')[1]?.split('/')[0] || null;
+            }
+            return parsed.searchParams.get('v');
+        }
+    } catch {}
+    return null;
+}
+
+// Parche para YoutubeExtractor.prototype.getRelatedTracks (Bugs #2 y #3)
+YoutubeExtractor.prototype.getRelatedTracks = async function (track, history) {
+    try {
+        let videoId = safeExtractYoutubeId(track?.bridgedTrack?.url || track?.url);
+
+        if (!videoId) {
+            const query = `${track?.title || ''} ${track?.author || ''}`.trim();
+            if (query) {
+                const searchRes = await this.handle(query, {
+                    type: QueryType.YOUTUBE_SEARCH,
+                    requestedBy: track?.requestedBy
+                });
+                const firstMatch = searchRes?.tracks?.[0];
+                if (firstMatch) {
+                    track.bridgedTrack = firstMatch;
+                    videoId = safeExtractYoutubeId(firstMatch.url);
+                }
+            }
+        }
+
+        if (!videoId) return this.createResponse();
+
+        const tube = this.innertube || await getInnertube(this.options || {});
+        const info = await tube.getInfo(videoId);
+        const next = info?.watch_next_feed;
+        if (!next) return this.createResponse();
+
+        const historyTracks = Array.isArray(history?.tracks)
+            ? history.tracks
+            : (history?.tracks?.toArray ? history.tracks.toArray() : []);
+
+        const historyIds = new Set(
+            historyTracks
+                .map(h => safeExtractYoutubeId(h?.bridgedTrack?.url || h?.url))
+                .filter(Boolean)
+        );
+
+        const recommended = next.filter(
+            v => v?.type === 'CompactVideo' && v.video_id && !historyIds.has(v.video_id)
+        );
+
+        if (!recommended.length) return this.createResponse();
+
+        const tracks = recommended.map(v => {
+            const title = v.title?.toString() || 'UNKNOWN TITLE';
+            const author = v.author?.name || 'UNKNOWN AUTHOR';
+            const duration = Util.buildTimeCode(Util.parseMS((v.duration?.seconds ?? 0) * 1000));
+            const thumb = v.thumbnails?.[0]?.url || `https://i.ytimg.com/vi/${v.video_id}/hqdefault.jpg`;
+
+            const t = new Track(this.context?.player, {
+                title,
+                description: title,
+                author,
+                url: `https://www.youtube.com/watch?v=${v.video_id}`,
+                thumbnail: thumb,
+                duration,
+                views: 0,
+                requestedBy: track?.requestedBy,
+                source: 'youtube',
+                queryType: QueryType.YOUTUBE_VIDEO,
+                live: !!v.is_live
+            });
+            t.extractor = this;
+            return t;
+        });
+
+        return this.createResponse(null, tracks);
+    } catch (err) {
+        console.error('⚠️ [Autoplay getRelatedTracks Error]:', err.message);
+        return this.createResponse();
+    }
+};
+
 // Parche para YoutubeExtractor: evita que secuestre URLs de Spotify, Apple Music o SoundCloud
 // y soluciona el soporte para YouTube Mixes (playlists dinámicas 'RD...') que no tienen 'v=' o usan PlaylistPanelVideo.
 const origYoutubeValidate = YoutubeExtractor.prototype.validate;
 YoutubeExtractor.prototype.validate = async function (query, type) {
     if (typeof query !== 'string') return false;
-    if (/https?:\/\/(?:open|play)\.spotify\.com\//i.test(query)) return false;
-    if (/https?:\/\/(?:music\.)?apple\.com\//i.test(query)) return false;
-    if (/https?:\/\/soundcloud\.com\//i.test(query)) return false;
+    const host = safeGetHostname(query);
+    if (
+        host === 'open.spotify.com' ||
+        host === 'play.spotify.com' ||
+        host === 'music.apple.com' ||
+        host === 'apple.com' ||
+        host === 'soundcloud.com' ||
+        host === 'm.soundcloud.com' ||
+        host === 'on.soundcloud.com'
+    ) {
+        return false;
+    }
     return origYoutubeValidate.call(this, query, type);
 };
 
@@ -107,7 +318,7 @@ YoutubeExtractor.prototype.handle = async function (query, context) {
         const videoId = urlObj.searchParams.get('v');
 
         try {
-            const tube = await getInnertube(this.options);
+            const tube = this.innertube || await getInnertube(this.options || {});
             const nextPayload = { playlistId: listId };
             if (videoId) nextPayload.videoId = videoId;
 
@@ -186,6 +397,7 @@ const client = new Client({
 // Buffer de streaming optimizado para el plan gratuito de Render (512MB RAM)
 // Evita el consumo excesivo de memoria RAM (highWaterMark seguro de 1MB)
 const player = new Player(client, {
+    queryCache: null, // Evita bug de expiración invertida en discord-player 7.2.0 y ahorra RAM en Render
     ytdlOptions: {
         quality: 'highestaudio',
         highWaterMark: 1 << 20, // 1MB en lugar de 32MB
@@ -200,13 +412,16 @@ const player = new Player(client, {
 // Hook global para puenteo confiable de audio a YouTube
 // Intercepta canciones que provienen de Spotify, Apple Music o fuentes no nativas
 // para buscar y extraer su audio de YouTube con logs claros paso a paso.
-onBeforeCreateStream(async (track, queryType, queue) => {
+onBeforeCreateStream(async (track, queryType) => {
     console.log(`🎵 [onBeforeCreateStream] Procesando: "${track.title}" (Fuente: ${track.source || 'desconocida'}, QueryType: ${queryType})`);
     
-    const isExternalSource = track.source === 'spotify' || 
-                             track.source === 'apple_music' || 
-                             track.url?.includes('spotify.com') || 
-                             track.url?.includes('apple.com');
+    const trackHost = safeGetHostname(track.url);
+    const isExternalSource = track.source === 'spotify' ||
+                             track.source === 'apple_music' ||
+                             trackHost === 'open.spotify.com' ||
+                             trackHost === 'play.spotify.com' ||
+                             trackHost === 'music.apple.com' ||
+                             trackHost === 'apple.com';
 
     if (isExternalSource) {
         const searchQuery = `${track.title} ${track.author || ''}`.trim();
@@ -228,6 +443,9 @@ onBeforeCreateStream(async (track, queryType, queue) => {
             const ytTrack = searchRes.tracks[0];
             console.log(`🎯 [Audio Bridge] Encontrado en YouTube: "${ytTrack.title}" (${ytTrack.url})`);
 
+            track.bridgedTrack = ytTrack;
+            track.bridgedExtractor = ytExt;
+
             const stream = await ytExt.stream(ytTrack);
             if (stream) {
                 console.log(`✅ [Audio Bridge] ¡Stream extraído con éxito para "${track.title}"!`);
@@ -248,6 +466,7 @@ const guildPlaylists = new Map();
 
 // Función auxiliar para alimentar las siguientes canciones de la playlist a la cola
 function feedNextPlaylistTrack(queue, targetSize = 2) {
+    if (!queue || queue.deleted || !queue.guild) return false;
     const pending = guildPlaylists.get(queue.guild.id);
     if (!pending || !pending.tracks || pending.tracks.length === 0) return false;
 
@@ -295,7 +514,9 @@ player.events.on('playerError', (queue, error, track) => {
     console.error(`❌ [Error de audio en ${queue.guild.id}] ${track?.title || 'Pista'}:`, error.stack || error.message || error);
     const channel = queue.metadata?.channel;
     if (channel) {
-        channel.send(`⚠️ No se pudo reproducir **${formatTitle(track?.title || 'la pista')}**: ${error.message}`).catch(() => {});
+        channel.send(
+            clampDiscordMessage(`⚠️ No se pudo reproducir **${truncateTitle(track?.title || 'la pista')}**: ${formatErrorMessage(error)}`)
+        ).catch(() => {});
     }
 
     // Si aún quedan pistas en la playlist pendiente, aseguramos que se preparen
@@ -304,10 +525,12 @@ player.events.on('playerError', (queue, error, track) => {
 
 player.events.on('playerSkip', (queue, track, reason, description) => {
     console.warn(`⏭️ [Salto en ${queue.guild.name}] ${track?.title || 'Pista'} saltada. Razón: ${reason} - ${description}`);
+    feedNextPlaylistTrack(queue, 2);
 });
 
 player.events.on('playerFinish', (queue, track) => {
     console.log(`⏹️ [${queue.guild.name}] Terminó de reproducir: ${track?.title || 'Pista'}`);
+    feedNextPlaylistTrack(queue, 2);
 });
 
 player.events.on('error', (queue, error) => {
@@ -363,7 +586,13 @@ client.once('clientReady', async () => {
         await player.extractors.register(YoutubeExtractor, ytOptions);
 
         // 2. Cargamos Spotify y AppleMusic (que se puentean directamente a través de YouTube sin depender de SoundCloud)
-        await player.extractors.loadMulti([SpotifyExtractor, AppleMusicExtractor]);
+        const spotifyOptions = {};
+        const spotifyClientId = process.env.SPOTIFY_CLIENT_ID || process.env.DP_SPOTIFY_CLIENT_ID;
+        const spotifyClientSecret = process.env.SPOTIFY_CLIENT_SECRET || process.env.DP_SPOTIFY_CLIENT_SECRET;
+        if (spotifyClientId) spotifyOptions.clientId = spotifyClientId;
+        if (spotifyClientSecret) spotifyOptions.clientSecret = spotifyClientSecret;
+        await player.extractors.register(SpotifyExtractor, spotifyOptions);
+        await player.extractors.register(AppleMusicExtractor, {});
 
         console.log(`✅ ¡Bot conectado como ${client.user.tag}!`);
         console.log('📦 Motores activos:', player.extractors.store.map(e => e.identifier).join(', '));
@@ -378,9 +607,12 @@ client.once('clientReady', async () => {
 // 5. Utilidades y Limpieza de URLs
 // ==========================================
 function cleanQuery(query) {
+    if (typeof query !== 'string') return '';
     const trimmed = query.trim();
+    if (!trimmed) return '';
     try {
-        if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+        const lower = trimmed.toLowerCase();
+        if (lower.startsWith('http://') || lower.startsWith('https://')) {
             const parsed = new URL(trimmed);
             // Eliminamos parámetros de rastreo manteniendo intactos IDs y playlists (v, list, t)
             parsed.searchParams.delete('si');
@@ -389,8 +621,39 @@ function cleanQuery(query) {
             parsed.searchParams.delete('utm_medium');
             parsed.searchParams.delete('utm_campaign');
 
-            if (parsed.hostname === 'youtube.com') {
+            const host = parsed.hostname.toLowerCase();
+            const ytHosts = ['youtube.com', 'm.youtube.com', 'music.youtube.com', 'gaming.youtube.com', 'www.youtube.com'];
+            if (ytHosts.includes(host)) {
+                parsed.protocol = 'https:';
                 parsed.hostname = 'www.youtube.com';
+                const lowerPath = parsed.pathname.toLowerCase();
+                let videoId = null;
+
+                if (lowerPath.startsWith('/shorts/') || lowerPath.startsWith('/live/')) {
+                    const prefixLength = lowerPath.startsWith('/shorts/') ? '/shorts/'.length : '/live/'.length;
+                    const id = parsed.pathname.slice(prefixLength).split('/')[0];
+                    if (id) {
+                        parsed.pathname = '/watch';
+                        videoId = id;
+                    }
+                } else if (lowerPath === '/watch' && parsed.searchParams.has('v')) {
+                    parsed.pathname = '/watch';
+                    videoId = parsed.searchParams.get('v');
+                }
+
+                if (videoId) {
+                    const extraParams = [];
+                    for (const [k, val] of parsed.searchParams.entries()) {
+                        if (k !== 'v') extraParams.push([k, val]);
+                    }
+                    parsed.search = '';
+                    parsed.searchParams.append('v', videoId);
+                    for (const [k, val] of extraParams) {
+                        parsed.searchParams.append(k, val);
+                    }
+                }
+            } else if (host === 'youtu.be' || host === 'open.spotify.com' || host === 'music.apple.com' || host === 'itunes.apple.com') {
+                parsed.protocol = 'https:';
             }
             return parsed.toString();
         }
@@ -401,9 +664,41 @@ function cleanQuery(query) {
 }
 
 function formatTitle(title) {
-    if (!title) return 'Canción';
-    // Remueve asteriscos o caracteres markdown conflictivos para que Discord no rompa el formato en negrita
-    return title.replace(/[*_`~]/g, '').trim();
+    if (!title || typeof title !== 'string') return 'Canción';
+    // Deshace escapes de Markdown generados por Track (escapeMarkdown) antes de limpiar símbolos conflictivos
+    return title.replace(/\\([*_`~\\|])/g, '$1').replace(/[*_`~]/g, '').trim();
+}
+
+function truncateTitle(title, max = 200) {
+    const formatted = formatTitle(title);
+    if (formatted.length <= max) return formatted;
+    return `${formatted.slice(0, Math.max(0, max - 3))}...`;
+}
+
+function clampDiscordMessage(text, max = 1950) {
+    if (typeof text !== 'string') return '';
+    if (text.length <= max) return text;
+    return `${text.slice(0, Math.max(0, max - 3))}...`;
+}
+
+function formatErrorMessage(error) {
+    if (!error) return 'Error desconocido';
+    const raw = typeof error === 'string' ? error : (error.message || String(error));
+    const firstLine = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || 'Error desconocido';
+    return firstLine.length > 200 ? `${firstLine.slice(0, 197)}...` : firstLine;
+}
+
+function isVoiceChannelEmptyOfHumans(channel) {
+    return channel?.members?.filter ? channel.members.filter(m => !m.user?.bot).size === 0 : false;
+}
+
+function isQueueBuffering(queue) {
+    if (!queue) return false;
+    try {
+        return Boolean(queue.node?.isBuffering?.());
+    } catch {
+        return queue.dispatcher?.audioPlayer?.state?.status === 'buffering';
+    }
 }
 
 // ==========================================
@@ -426,7 +721,8 @@ client.on('messageCreate', async (message) => {
         }
 
         const query = cleanQuery(rawQuery);
-        const voiceChannel = message.member.voice.channel;
+        const displayQuery = query.length > 200 ? `${query.slice(0, 197)}...` : query;
+        const voiceChannel = message.member?.voice?.channel;
         if (!voiceChannel) {
             return message.reply('❌ ¡Debes estar conectado a un canal de voz primero!');
         }
@@ -436,7 +732,17 @@ client.on('messageCreate', async (message) => {
             return message.reply('❌ No tengo permisos suficientes para unirme y hablar en tu canal de voz.');
         }
 
-        const searchMessage = await message.reply(`🔍 Buscando \`${query}\`...`);
+        const existingQueue = player.nodes.get(message.guild);
+        if (
+            existingQueue?.channel &&
+            existingQueue.channel.id !== voiceChannel.id &&
+            !isVoiceChannelEmptyOfHumans(existingQueue.channel)
+        ) {
+            return message.reply('❌ Ya estoy conectado en otro canal de voz. Únete a ese canal de voz para agregar canciones.');
+        }
+
+        const searchMessage = await message.reply(`🔍 Buscando \`${displayQuery}\`...`);
+        let queue = null;
 
         try {
             const searchResult = await player.search(query, {
@@ -444,11 +750,11 @@ client.on('messageCreate', async (message) => {
             });
 
             if (!searchResult || searchResult.isEmpty()) {
-                return searchMessage.edit(`❌ No se encontraron resultados para \`${query}\`.`);
+                return searchMessage.edit(`❌ No se encontraron resultados para \`${displayQuery}\`.`);
             }
 
             // Crear o recuperar la cola del servidor
-            const queue = player.nodes.create(message.guild, {
+            queue = player.nodes.create(message.guild, {
                 metadata: {
                     channel: message.channel,
                     requestedBy: message.author
@@ -461,86 +767,141 @@ client.on('messageCreate', async (message) => {
                 bufferingTimeout: 1500
             });
 
+            const entry = queue.tasksQueue.acquire();
+            await entry.getTask();
+
             try {
-                if (!queue.channel || queue.channel.id !== voiceChannel.id || !queue.connection) {
-                    await queue.connect(voiceChannel);
+                if (queue.deleted) {
+                    return searchMessage.edit('⏹️ La solicitud fue cancelada.');
                 }
-                if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Ready) {
-                    await entersState(queue.connection, VoiceConnectionStatus.Ready, 20000);
+
+                if (
+                    queue.channel &&
+                    queue.channel.id !== voiceChannel.id &&
+                    !isVoiceChannelEmptyOfHumans(queue.channel)
+                ) {
+                    return searchMessage.edit('❌ Ya estoy conectado en otro canal de voz. Únete a ese canal de voz para agregar canciones.');
                 }
-            } catch (connErr) {
-                console.error('❌ Error conectando a canal de voz:', connErr);
-                return searchMessage.edit(`❌ No se pudo conectar al canal de voz: ${connErr.message}`);
-            }
 
-            const isPlaylist = searchResult.hasPlaylist() && searchResult.tracks.length > 1;
-
-            if (isPlaylist) {
-                const tracks = searchResult.tracks;
-                const playlistTitle = searchResult.playlist?.title || 'Lista de reproducción';
-
-                // Si ya había una cola sonando
-                const isCurrentlyPlaying = queue.isPlaying();
-
-                if (!isCurrentlyPlaying) {
-                    // Modo inicial: Cargar pista actual + 2 de reserva en cola
-                    queue.addTrack(tracks[0]);
-                    if (tracks[1]) queue.addTrack(tracks[1]);
-                    if (tracks[2]) queue.addTrack(tracks[2]);
-
-                    // Las canciones restantes quedan pendientes en memoria
-                    const pendingTracks = tracks.slice(3);
-                    guildPlaylists.set(message.guild.id, {
-                        title: playlistTitle,
-                        tracks: pendingTracks,
-                        totalCount: tracks.length,
-                        channel: message.channel
-                    });
-
-                    await queue.node.play(null, { queue: false });
-
+                try {
+                    if (!queue.channel || queue.channel.id !== voiceChannel.id || !queue.connection) {
+                        queue.__pendingVoiceChannelId = voiceChannel.id;
+                        try {
+                            await queue.connect(voiceChannel);
+                        } finally {
+                            delete queue.__pendingVoiceChannelId;
+                        }
+                    }
+                    if (queue.connection && queue.connection.state.status !== VoiceConnectionStatus.Ready) {
+                        await entersState(queue.connection, VoiceConnectionStatus.Ready, 20000);
+                    }
+                } catch (connErr) {
+                    if (queue.deleted) {
+                        try {
+                            queue.dispatcher?.disconnect?.();
+                        } catch {}
+                        return searchMessage.edit('⏹️ La solicitud fue cancelada.');
+                    }
+                    console.error('❌ Error conectando a canal de voz:', connErr);
                     return searchMessage.edit(
-                        `🎶 Playlist **${formatTitle(playlistTitle)}** añadida (**${tracks.length}** canciones)`
+                        clampDiscordMessage(`❌ No se pudo conectar al canal de voz: ${formatErrorMessage(connErr)}`)
                     );
-                } else {
-                    // Si ya se está reproduciendo música, sumamos la playlist a la lista de espera pendiente
-                    const currentPending = guildPlaylists.get(message.guild.id);
-                    if (currentPending) {
-                        currentPending.tracks.push(...tracks);
-                        currentPending.totalCount += tracks.length;
-                    } else {
+                }
+
+                if (queue.deleted) {
+                    try {
+                        queue.dispatcher?.disconnect?.();
+                    } catch {}
+                    return searchMessage.edit('⏹️ La solicitud fue cancelada.');
+                }
+
+                const isPlaylist = searchResult.hasPlaylist() && searchResult.tracks.length > 1;
+                const isQueueActive = queue.isPlaying() || isQueueBuffering(queue) || Boolean(queue.isTransitioning?.()) || queue.currentTrack != null;
+
+                if (isPlaylist) {
+                    const tracks = searchResult.tracks;
+                    const playlistTitle = searchResult.playlist?.title || 'Lista de reproducción';
+
+                    if (!isQueueActive) {
+                        // Modo inicial: Cargar pista actual + 2 de reserva en cola
+                        queue.addTrack(tracks[0]);
+                        if (tracks[1]) queue.addTrack(tracks[1]);
+                        if (tracks[2]) queue.addTrack(tracks[2]);
+
+                        // Las canciones restantes quedan pendientes en memoria
+                        const pendingTracks = tracks.slice(3);
                         guildPlaylists.set(message.guild.id, {
                             title: playlistTitle,
-                            tracks: [...tracks],
+                            tracks: pendingTracks,
                             totalCount: tracks.length,
                             channel: message.channel
                         });
+
+                        await queue.node.play(null, { queue: false });
+                        if (queue.deleted) {
+                            return searchMessage.edit('⏹️ La solicitud fue cancelada.');
+                        }
+
+                        return searchMessage.edit(
+                            clampDiscordMessage(
+                                `🎶 Playlist **${truncateTitle(playlistTitle)}** añadida (**${tracks.length}** canciones)`
+                            )
+                        );
+                    } else {
+                        // Si ya se está reproduciendo música, sumamos la playlist a la lista de espera pendiente
+                        const currentPending = guildPlaylists.get(message.guild.id);
+                        if (currentPending) {
+                            currentPending.tracks.push(...tracks);
+                            currentPending.totalCount += tracks.length;
+                        } else {
+                            guildPlaylists.set(message.guild.id, {
+                                title: playlistTitle,
+                                tracks: [...tracks],
+                                totalCount: tracks.length,
+                                channel: message.channel
+                            });
+                        }
+
+                        // Si por algún motivo la cola tenía 0 canciones en espera, alimentamos una
+                        feedNextPlaylistTrack(queue);
+
+                        return searchMessage.edit(
+                            clampDiscordMessage(
+                                `🎶 Playlist **${truncateTitle(playlistTitle)}** añadida (**${tracks.length}** canciones)`
+                            )
+                        );
                     }
-
-                    // Si por algún motivo la cola tenía 0 canciones en espera, alimentamos una
-                    feedNextPlaylistTrack(queue);
-
-                    return searchMessage.edit(
-                        `🎶 Playlist **${formatTitle(playlistTitle)}** añadida (**${tracks.length}** canciones)`
-                    );
-                }
-            } else {
-                // Canción individual
-                const track = searchResult.tracks[0];
-                const wasPlaying = queue.isPlaying();
-
-                queue.addTrack(track);
-
-                if (!wasPlaying) {
-                    await queue.node.play(null, { queue: false });
-                    return searchMessage.edit(`🎶 Reproduciendo ahora: **${formatTitle(track.title)}**`);
                 } else {
-                    return searchMessage.edit(`🎶 **${formatTitle(track.title)}** añadida a la cola.`);
+                    // Canción individual
+                    const track = searchResult.tracks[0];
+
+                    queue.addTrack(track);
+
+                    if (!isQueueActive) {
+                        await queue.node.play(null, { queue: false });
+                        if (queue.deleted) {
+                            return searchMessage.edit('⏹️ La solicitud fue cancelada.');
+                        }
+                        return searchMessage.edit(
+                            clampDiscordMessage(`🎶 Reproduciendo ahora: **${truncateTitle(track.title)}**`)
+                        );
+                    } else {
+                        return searchMessage.edit(
+                            clampDiscordMessage(`🎶 **${truncateTitle(track.title)}** añadida a la cola.`)
+                        );
+                    }
                 }
+            } finally {
+                queue.tasksQueue.release();
             }
         } catch (error) {
+            if (error?.message === 'Cancelled' || queue?.deleted) {
+                return searchMessage.edit('⏹️ La solicitud fue cancelada.');
+            }
             console.error('❌ Error en comando !play:', error);
-            return searchMessage.edit(`❌ Ocurrió un error al procesar la solicitud: ${error.message}`);
+            return searchMessage.edit(
+                clampDiscordMessage(`❌ Ocurrió un error al procesar la solicitud: ${formatErrorMessage(error)}`)
+            );
         }
     }
 
@@ -553,12 +914,17 @@ client.on('messageCreate', async (message) => {
             return message.reply('❌ No hay ninguna canción reproduciéndose ahora mismo.');
         }
 
+        const userVoice = message.member?.voice?.channel;
+        if (!userVoice || (queue.channel && queue.channel.id !== userVoice.id)) {
+            return message.reply('❌ Debes estar en el mismo canal de voz que el bot para saltar la canción.');
+        }
+
         const currentTitle = queue.currentTrack?.title || 'Canción actual';
         // Aseguramos que haya pistas en la cola antes de saltar
         feedNextPlaylistTrack(queue, 2);
 
         queue.node.skip();
-        return message.reply(`⏭️ Se saltó: **${formatTitle(currentTitle)}**.`);
+        return message.reply(clampDiscordMessage(`⏭️ Se saltó: **${truncateTitle(currentTitle)}**.`));
     }
 
     // ------------------------------------------
@@ -566,25 +932,87 @@ client.on('messageCreate', async (message) => {
     // ------------------------------------------
     if (command === 'queue') {
         const queue = player.nodes.get(message.guild);
-        if (!queue || !queue.isPlaying()) {
+        const hasQueueContent = Boolean(
+            queue && (
+                queue.isPlaying() ||
+                isQueueBuffering(queue) ||
+                Boolean(queue.isTransitioning?.()) ||
+                queue.currentTrack != null ||
+                queue.tracks.size > 0
+            )
+        );
+        if (!hasQueueContent) {
             return message.reply('❌ No hay ninguna canción en la cola actualmente.');
         }
+
+        const MAX_QUEUE_LENGTH = 1950;
+        const MAX_UPCOMING_DISPLAY = 10;
 
         const current = queue.currentTrack;
         const upcoming = queue.tracks.toArray();
         const pending = guildPlaylists.get(message.guild.id);
 
-        let response = `🎵 **Reproduciendo ahora:**\n▶️ **${formatTitle(current?.title)}** (${current?.duration})\n\n`;
+        const currentLine = current
+            ? `▶️ **${formatTitle(current.title)}** (${current.duration || '0:00'})`
+            : '⏳ **Cargando / en buffer...**';
+        let response = `🎵 **Reproduciendo ahora:**\n${currentLine}\n\n`;
+
+        const pendingSection = (pending && pending.tracks.length > 0)
+            ? `\n📦 **Playlist en espera (Render mode):** ${pending.tracks.length} canciones pendientes por procesar consecutivamente de **${formatTitle(pending.title)}**.`
+            : '';
 
         if (upcoming.length > 0) {
-            response += `📋 **Siguiente en cola lista:**\n`;
-            upcoming.forEach((t, i) => {
-                response += `${i + 1}. **${formatTitle(t.title)}** (${t.duration})\n`;
-            });
+            const visibleTracks = upcoming.slice(0, MAX_UPCOMING_DISPLAY);
+            let upcomingSection = '📋 **Siguiente en cola lista:**\n';
+            let shownCount = 0;
+
+            for (let i = 0; i < visibleTracks.length; i += 1) {
+                const t = visibleTracks[i];
+                const line = `${i + 1}. **${formatTitle(t.title)}** (${t.duration || '0:00'})\n`;
+                const remainingAfterThis = upcoming.length - (i + 1);
+                const remainderNotice = remainingAfterThis > 0
+                    ? `...y ${remainingAfterThis} canción(es) más en la cola inmediata.\n`
+                    : '';
+
+                if (response.length + upcomingSection.length + line.length + remainderNotice.length + pendingSection.length <= MAX_QUEUE_LENGTH) {
+                    upcomingSection += line;
+                    shownCount += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if (shownCount === 0 && visibleTracks.length > 0) {
+                const t = visibleTracks[0];
+                const prefix = '1. **';
+                const suffix = `** (${t.duration || '0:00'})\n`;
+                const remainingAfterFirst = upcoming.length - 1;
+                const remainderNotice = remainingAfterFirst > 0
+                    ? `...y ${remainingAfterFirst} canción(es) más en la cola inmediata.\n`
+                    : '';
+                const available = MAX_QUEUE_LENGTH - response.length - upcomingSection.length - prefix.length - suffix.length - remainderNotice.length - pendingSection.length;
+                if (available > 10) {
+                    const titleText = formatTitle(t.title);
+                    const clippedTitle = titleText.length > available ? `${titleText.slice(0, available - 3)}...` : titleText;
+                    upcomingSection += `${prefix}${clippedTitle}${suffix}`;
+                    shownCount = 1;
+                }
+            }
+
+            const hiddenCount = upcoming.length - shownCount;
+            if (hiddenCount > 0) {
+                upcomingSection += `...y ${hiddenCount} canción(es) más en la cola inmediata.\n`;
+            }
+
+            response += upcomingSection;
         }
 
-        if (pending && pending.tracks.length > 0) {
-            response += `\n📦 **Playlist en espera (Render mode):** ${pending.tracks.length} canciones pendientes por procesar consecutivamente de **${formatTitle(pending.title)}**.`;
+        if (pendingSection) {
+            response += pendingSection;
+        }
+
+        if (response.length > MAX_QUEUE_LENGTH) {
+            response = `${response.slice(0, MAX_QUEUE_LENGTH - 3)}...`;
         }
 
         return message.reply(response);
@@ -597,6 +1025,11 @@ client.on('messageCreate', async (message) => {
         const queue = player.nodes.get(message.guild);
         if (!queue) {
             return message.reply('❌ Primero debes poner a reproducir al menos una canción (!play).');
+        }
+
+        const userVoice = message.member?.voice?.channel;
+        if (!userVoice || (queue.channel && queue.channel.id !== userVoice.id)) {
+            return message.reply('❌ Debes estar en el mismo canal de voz que el bot para cambiar el modo automático.');
         }
 
         const isAutoplay = queue.repeatMode === QueueRepeatMode.AUTOPLAY;
@@ -615,15 +1048,35 @@ client.on('messageCreate', async (message) => {
     // ------------------------------------------
     if (command === 'stop') {
         const queue = player.nodes.get(message.guild);
-        // Limpiamos la playlist pendiente de la memoria
-        guildPlaylists.delete(message.guild.id);
+        const hasActiveOrConnectedQueue = Boolean(
+            queue && (
+                queue.connection ||
+                queue.channel ||
+                queue.__pendingVoiceChannelId ||
+                queue.isPlaying() ||
+                isQueueBuffering(queue) ||
+                Boolean(queue.isTransitioning?.()) ||
+                queue.currentTrack != null ||
+                queue.tracks.size > 0 ||
+                (queue.tasksQueue?.size || 0) > 0 ||
+                (queue.node?.tasksQueue?.size || 0) > 0
+            )
+        );
 
-        if (!queue || !queue.isPlaying()) {
+        if (!hasActiveOrConnectedQueue) {
             return message.reply('❌ No hay ninguna canción reproduciéndose ahora mismo.');
         }
 
+        const userVoice = message.member?.voice?.channel;
+        const activeChannelId = queue.channel?.id || queue.__pendingVoiceChannelId;
+        if (!userVoice || (activeChannelId && activeChannelId !== userVoice.id)) {
+            return message.reply('❌ Debes estar en el mismo canal de voz que el bot para detener la música.');
+        }
+
+        // Limpiamos la playlist pendiente de la memoria solo después de validar cola y canal de voz
+        guildPlaylists.delete(message.guild.id);
         queue.delete();
-        return message.reply('⏹️ Reproducción detenida y cola limpiada. Me he desconectado.');
+        return message.reply('⏹️ Música detenida y cola limpiada.');
     }
 
     // ------------------------------------------
@@ -644,8 +1097,29 @@ client.on('messageCreate', async (message) => {
 // ==========================================
 // 7. Iniciar Sesión en Discord
 // ==========================================
-if (!process.env.DISCORD_TOKEN) {
-    console.error('❌ ERROR CRÍTICO: No se encontró la variable DISCORD_TOKEN en las variables de entorno o archivo .env');
-} else {
-    client.login(process.env.DISCORD_TOKEN);
+function startBot() {
+    if (!process.env.DISCORD_TOKEN) {
+        console.error('❌ ERROR CRÍTICO: No se encontró la variable DISCORD_TOKEN en las variables de entorno o archivo .env');
+        return null;
+    }
+    return client.login(process.env.DISCORD_TOKEN);
 }
+
+if (require.main === module) {
+    startBot();
+}
+
+module.exports = {
+    app,
+    client,
+    player,
+    guildPlaylists,
+    feedNextPlaylistTrack,
+    cleanQuery,
+    formatTitle,
+    truncateTitle,
+    clampDiscordMessage,
+    formatErrorMessage,
+    safeExtractYoutubeId,
+    safeGetHostname
+};
