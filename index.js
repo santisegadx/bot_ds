@@ -13,9 +13,21 @@ const { SpotifyExtractor, AppleMusicExtractor } = require('@discord-player/extra
 // ==========================================
 const app = express();
 const PORT = process.env.PORT || 3000;
+let lastLoginError = null;
 
 app.get('/', (req, res) => {
     res.send('🎵 Bot de música activo y funcionando 24/7 en Render');
+});
+
+app.get('/status', (req, res) => {
+    res.json({
+        online: client.isReady(),
+        tag: client.user ? client.user.tag : null,
+        wsStatus: client.ws?.status ?? null,
+        hasToken: Boolean(process.env.DISCORD_TOKEN),
+        lastLoginError,
+        uptime: Math.floor(process.uptime())
+    });
 });
 
 function startServer() {
@@ -392,6 +404,29 @@ const client = new Client({
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.MessageContent
     ]
+});
+
+// Listeners de diagnóstico para conexión y errores de Discord Gateway
+client.on('error', (err) => {
+    console.error('❌ [Discord Client Error]:', err.stack || err.message || err);
+});
+client.on('warn', (info) => {
+    console.warn('⚠️ [Discord Client Warn]:', info);
+});
+client.on('shardError', (err, shardId) => {
+    console.error(`❌ [Discord Shard ${shardId} Error]:`, err.stack || err.message || err);
+});
+client.on('shardDisconnect', (event, shardId) => {
+    console.warn(`⚠️ [Discord Shard ${shardId} Desconectado (Código: ${event?.code})]:`, event?.reason || 'Sin razón');
+});
+client.on('shardReconnecting', (shardId) => {
+    console.log(`🔄 [Discord Shard ${shardId} Reconectando]...`);
+});
+client.on('shardResume', (shardId, replayedEvents) => {
+    console.log(`✅ [Discord Shard ${shardId} Reanudado] (${replayedEvents} eventos)`);
+});
+client.on('invalidated', () => {
+    console.error('❌ [Discord Session Invalidated]: La sesión del bot fue invalidada por Discord.');
 });
 
 // Buffer de streaming optimizado para el plan gratuito de Render (512MB RAM)
@@ -1098,11 +1133,33 @@ client.on('messageCreate', async (message) => {
 // 7. Iniciar Sesión en Discord
 // ==========================================
 function startBot() {
-    if (!process.env.DISCORD_TOKEN) {
+    const rawToken = process.env.DISCORD_TOKEN;
+    const token = typeof rawToken === 'string' ? rawToken.trim().replace(/^["']|["']$/g, '') : '';
+    if (!token) {
+        lastLoginError = 'DISCORD_TOKEN no encontrado o vacío';
         console.error('❌ ERROR CRÍTICO: No se encontró la variable DISCORD_TOKEN en las variables de entorno o archivo .env');
         return null;
     }
-    return client.login(process.env.DISCORD_TOKEN);
+
+    console.log(`🔄 Iniciando sesión en Discord (token detectado, longitud: ${token.length})...`);
+    try {
+        return client.login(token)
+            .then((res) => {
+                lastLoginError = null;
+                console.log('📡 Token aceptado por Discord. Esperando evento clientReady...');
+                return res;
+            })
+            .catch((err) => {
+                const msg = err?.stack || err?.message || String(err);
+                lastLoginError = err?.message || String(err);
+                console.error('❌ ERROR CRÍTICO al iniciar sesión en Discord (async):', msg);
+                return null;
+            });
+    } catch (syncErr) {
+        lastLoginError = syncErr?.message || String(syncErr);
+        console.error('❌ ERROR CRÍTICO al iniciar sesión en Discord (sync):', syncErr.stack || syncErr.message || syncErr);
+        return null;
+    }
 }
 
 if (require.main === module) {
