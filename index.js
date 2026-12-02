@@ -899,13 +899,16 @@ async function customCreateStream(track, ext, deps = {}) {
     const errors = [];
     const downloadOpts = {
         filter: [{ hasAudio: true, hasVideo: false }, { hasAudio: true }],
-        quality: Quality.HighestAudio,
+        quality: Quality?.HighestAudio || 'highestaudio',
         highWaterMark: 1 << 20
     };
 
     // Intento 0: @distube/ytdl-core v5 autenticado (solo si existe YOUTUBE_COOKIE)
     if (youtubeCookie) {
         try {
+            if (typeof YtdlClass !== 'function') {
+                throw new Error('@distube/ytdl-core v5 no está instalado (ejecutá npm install)');
+            }
             const ytdlAuth = new YtdlClass({ cookie: youtubeCookie, fetch: fetchImpl });
             const rawStream = ytdlAuth.download(videoId, downloadOpts);
             const verifiedStream = await probeFn(rawStream, probeTimeoutMs);
@@ -966,6 +969,9 @@ async function customCreateStream(track, ext, deps = {}) {
 
     // Intento 3: @distube/ytdl-core v5 anónimo
     try {
+        if (typeof YtdlClass !== 'function') {
+            throw new Error('@distube/ytdl-core v5 no está instalado (ejecutá npm install)');
+        }
         const ytdlAnon = new YtdlClass({ fetch: fetchImpl });
         const rawStream = ytdlAnon.download(videoId, downloadOpts);
         const verifiedStream = await probeFn(rawStream, probeTimeoutMs);
