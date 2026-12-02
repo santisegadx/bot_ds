@@ -4,13 +4,16 @@
   "description": "Bot de Discord para música",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js",
+    "start": "node --max-http-header-size=65536 index.js",
     "test": "node --test test/index.test.js",
     "lint": "eslint --no-eslintrc --parser-options ecmaVersion:2020 --env node,es6 --rule 'no-undef: error' --rule 'no-unused-vars: warn' index.js test/index.test.js"
   },
+  "engines": {
+    "node": ">=22.22.2"
+  },
   "dependencies": {
     "@discord-player/extractor": "^7.2.0",
-    "@distube/ytdl-core": "^4.16.12",
+    "@distube/ytdl-core": "^5.2.1",
     "@snazzah/davey": "^0.1.12",
     "discord-api-types": "^0.38.56",
     "discord-player": "^7.2.0",
@@ -23,8 +26,9 @@
     "mediaplex": "^1.0.0",
     "opusscript": "^0.0.8",
     "play-dl": "^1.9.7",
-    "simple-ytdl-core": "^1.1.1",
+    "simple-ytdl-core": "^1.2.2",
+    "undici": "^6.29.0",
     "youtube-ext": "^1.1.25",
-    "youtubei.js": "^18.1.0"
+    "youtubei.js": "^18.3.0"
   }
 }
