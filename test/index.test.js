@@ -1823,4 +1823,564 @@ describe('Discord Music Bot — Offline E2E Verification (Bugs #1–#13)', () =>
             );
         }
     });
+
+    // -----------------------------------------------------------------------
+    // Fix #1: YouTube UND_ERR_HEADERS_OVERFLOW, Platform.shim.fetch, extractors error & /status
+    // -----------------------------------------------------------------------
+    test('Fix #1: Platform.shim.fetch handles >16KB headers and Request objects via undici.Agent(131072), package.json flags & /status extractors', async () => {
+        const http = require('node:http');
+        const pkg = require('../package.json');
+
+        assert.equal(youtubeiJs.Platform.shim.fetch, bot.ytFetch, 'Platform.shim.fetch must be configured with ytFetch');
+        assert.ok(pkg.scripts.start.includes('--max-http-header-size=65536'), 'scripts.start must include --max-http-header-size=65536');
+        assert.equal(pkg.engines?.node, '>=22.22.2', 'package.json engines.node must be >=22.22.2');
+        assert.ok(bot.player.extractors.listenerCount('error') >= 1, 'player.extractors must have an error listener');
+
+        // Start a local HTTP server that returns >24KB of headers and echoes POST body
+        const server = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', (c) => chunks.push(c));
+            req.on('end', () => {
+                // ~24KB of headers (exceeds Node/Undici default 16KB limit)
+                for (let i = 0; i < 30; i += 1) {
+                    res.setHeader(`X-Large-Header-${i}`, 'a'.repeat(800));
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    method: req.method,
+                    customHeader: req.headers['x-test-client'],
+                    body: Buffer.concat(chunks).toString('utf8')
+                }));
+            });
+        });
+
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const { port } = server.address();
+        try {
+            const reqObj = new Request(`http://127.0.0.1:${port}/youtubei/v1/player`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-Test-Client': 'youtubei-test' },
+                body: JSON.stringify({ videoId: 'dQw4w9WgXcQ' })
+            });
+
+            const res = await bot.ytFetch(reqObj);
+            assert.equal(res.status, 200);
+            const json = await res.json();
+            assert.equal(json.method, 'POST');
+            assert.equal(json.customHeader, 'youtubei-test');
+            assert.equal(json.body, JSON.stringify({ videoId: 'dQw4w9WgXcQ' }));
+        } finally {
+            await new Promise((resolve) => server.close(resolve));
+        }
+
+        // Verify /status exposes extractors and redacted lastDebug
+        const statusServer = http.createServer(bot.app);
+        await new Promise((resolve) => statusServer.listen(0, '127.0.0.1', resolve));
+        const statusPort = statusServer.address().port;
+        try {
+            bot.client.emit('debug', 'Provided token: MTIzNDU2Nzg5.FAKE.SECRET_TOKEN_XYZ');
+            const statusRes = await fetch(`http://127.0.0.1:${statusPort}/status`);
+            assert.equal(statusRes.status, 200);
+            const statusBody = await statusRes.json();
+            assert.ok(Array.isArray(statusBody.extractors), '/status must expose extractors array');
+            assert.ok(statusBody.lastDebug.includes('Provided token: [REDACTED]'), 'Provided token must be redacted in lastDebug');
+            assert.equal(statusBody.lastDebug.includes('SECRET_TOKEN_XYZ'), false, 'Raw token must never appear in /status');
+        } finally {
+            await new Promise((resolve) => statusServer.close(resolve));
+        }
+    });
+
+    // -----------------------------------------------------------------------
+    // Fix #2: probeReadableStream & customCreateStream fallback chain
+    // -----------------------------------------------------------------------
+    test('Fix #2: probeReadableStream preserves first chunk and rejects on lazy 403 error, empty stream, or timeout', async () => {
+        // Case A: valid stream preserves all bytes including first chunk
+        const good = new PassThrough();
+        const probePromise = bot.probeReadableStream(good, 2000);
+        good.write(Buffer.from('HEADER_'));
+        good.write(Buffer.from('AUDIO_BODY'));
+        good.end();
+
+        const verified = await probePromise;
+        const collected = [];
+        for await (const chunk of verified) {
+            collected.push(chunk);
+        }
+        assert.equal(Buffer.concat(collected).toString('utf8'), 'HEADER_AUDIO_BODY');
+
+        // Case B: lazy error before first chunk rejects
+        const failing = new PassThrough();
+        const failPromise = bot.probeReadableStream(failing, 2000);
+        setImmediate(() => failing.destroy(new Error('HTTP 403 Forbidden')));
+        await assert.rejects(failPromise, /403 Forbidden/);
+
+        // Case C: empty stream rejects
+        const empty = new PassThrough();
+        const emptyPromise = bot.probeReadableStream(empty, 2000);
+        empty.end();
+        await assert.rejects(emptyPromise, /sin entregar/);
+
+        // Case D: stalled stream times out cleanly without unhandled error
+        const stalled = new PassThrough();
+        await assert.rejects(bot.probeReadableStream(stalled, 40), /Timeout sondeando stream/);
+    });
+
+    test('Fix #2: customCreateStream follows exact fallback order with and without YOUTUBE_COOKIE', async () => {
+        const track = { url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' };
+
+        const makeGoodStream = (label) => {
+            const pt = new PassThrough();
+            setImmediate(() => {
+                pt.write(Buffer.from(`chunk-from-${label}`));
+                pt.end();
+            });
+            return pt;
+        };
+
+        const makeLazy403Stream = () => {
+            const pt = new PassThrough();
+            setImmediate(() => pt.destroy(new Error('Lazy HTTP 403')));
+            return pt;
+        };
+
+        // Case 1: With YOUTUBE_COOKIE, all engines fail until SABR (verifies full order)
+        {
+            const calls = [];
+            class FakeYtdl {
+                constructor(opts) {
+                    this.opts = opts;
+                }
+                download(videoId) {
+                    const mode = this.opts.cookie ? 'ytdl-auth' : 'ytdl-anon';
+                    calls.push(`${mode}:${videoId}`);
+                    return makeLazy403Stream();
+                }
+            }
+            const fakeExt = {
+                innertube: {
+                    async download(videoId, opts) {
+                        calls.push(`innertube-${opts.client}:${videoId}`);
+                        return makeLazy403Stream();
+                    }
+                }
+            };
+
+            const stream = await bot.customCreateStream(track, fakeExt, {
+                cookie: 'SID=abc123; HSID=xyz',
+                Ytdl: FakeYtdl,
+                createAdaptiveStreamMultiStep: async (_tube, videoId) => {
+                    calls.push(`simple-adaptive:${videoId}`);
+                    return makeLazy403Stream();
+                },
+                createSabrStream: async (_tube, videoId) => {
+                    calls.push(`simple-sabr:${videoId}`);
+                    return makeGoodStream('SABR');
+                },
+                probeTimeoutMs: 1000
+            });
+
+            assert.deepEqual(calls, [
+                'ytdl-auth:dQw4w9WgXcQ',
+                'innertube-VISIONOS:dQw4w9WgXcQ',
+                'innertube-IOS:dQw4w9WgXcQ',
+                'ytdl-anon:dQw4w9WgXcQ',
+                'simple-adaptive:dQw4w9WgXcQ',
+                'simple-sabr:dQw4w9WgXcQ'
+            ]);
+
+            const chunks = [];
+            for await (const c of stream) chunks.push(c);
+            assert.equal(Buffer.concat(chunks).toString('utf8'), 'chunk-from-SABR');
+        }
+
+        // Case 2: Without YOUTUBE_COOKIE, skips ytdl-auth and succeeds on IOS after VISIONOS 403
+        {
+            const calls = [];
+            class FakeYtdl {
+                constructor(opts) {
+                    this.opts = opts;
+                }
+                download(videoId) {
+                    calls.push(this.opts.cookie ? `ytdl-auth:${videoId}` : `ytdl-anon:${videoId}`);
+                    return makeLazy403Stream();
+                }
+            }
+            const fakeExt = {
+                innertube: {
+                    async download(videoId, opts) {
+                        calls.push(`innertube-${opts.client}:${videoId}`);
+                        if (opts.client === 'VISIONOS') return makeLazy403Stream();
+                        return makeGoodStream('IOS');
+                    }
+                }
+            };
+
+            const stream = await bot.customCreateStream(track, fakeExt, {
+                cookie: '',
+                Ytdl: FakeYtdl,
+                probeTimeoutMs: 1000
+            });
+
+            assert.deepEqual(calls, [
+                'innertube-VISIONOS:dQw4w9WgXcQ',
+                'innertube-IOS:dQw4w9WgXcQ'
+            ]);
+
+            const chunks = [];
+            for await (const c of stream) chunks.push(c);
+            assert.equal(Buffer.concat(chunks).toString('utf8'), 'chunk-from-IOS');
+        }
+    });
+
+    // -----------------------------------------------------------------------
+    // Fix #3: Autoplay LockupView + Video + exclude current videoId + deduplicate
+    // -----------------------------------------------------------------------
+    test('Fix #3: YoutubeExtractor.getRelatedTracks supports LockupView (VIDEO), Video, CompactVideo, excludes current ID and deduplicates', async () => {
+        const ytExt = new YoutubeExtractor(bot.player.extractors, {});
+
+        ytExt.innertube = {
+            async getInfo() {
+                return {
+                    watch_next_feed: [
+                        // Current videoId should be excluded
+                        makeCompactVideoNode('currentVid0', 'Current Song', 'Artist', 180),
+                        // LockupView VIDEO node
+                        {
+                            type: 'LockupView',
+                            content_type: 'VIDEO',
+                            content_id: 'lockupVid01',
+                            metadata: {
+                                title: { toString: () => 'Lockup Song' },
+                                metadata: {
+                                    metadata_rows: [
+                                        { metadata_parts: [{ text: { toString: () => 'Lockup Artist' } }] }
+                                    ]
+                                }
+                            },
+                            duration: { text: '4:12', seconds: 252 },
+                            content_image: {
+                                image: [{ url: 'https://i.ytimg.com/vi/lockupVid01/hqdefault.jpg' }]
+                            }
+                        },
+                        // Duplicate of lockupVid01 as CompactVideo -> must be deduplicated
+                        makeCompactVideoNode('lockupVid01', 'Lockup Song Dup', 'Lockup Artist', 252),
+                        // Non-video LockupView (PLAYLIST) -> must be ignored
+                        {
+                            type: 'LockupView',
+                            content_type: 'PLAYLIST',
+                            content_id: 'RDplaylist99',
+                            metadata: { title: { toString: () => 'Mix Playlist' } }
+                        },
+                        // Video node (using .id)
+                        {
+                            type: 'Video',
+                            id: 'videoNode02',
+                            title: { toString: () => 'Video Node Song' },
+                            author: { name: 'Video Node Artist' },
+                            duration: { seconds: 195 },
+                            thumbnails: [{ url: 'https://i.ytimg.com/vi/videoNode02/hqdefault.jpg' }],
+                            is_live: false
+                        }
+                    ]
+                };
+            }
+        };
+
+        const currentTrack = makeTrack(bot.player, {
+            url: 'https://www.youtube.com/watch?v=currentVid0'
+        });
+
+        const res = await ytExt.getRelatedTracks(currentTrack, { tracks: [] });
+        assert.equal(res.tracks.length, 2, 'Should return exactly 2 unique video recommendations');
+        assert.equal(res.tracks[0].url, 'https://www.youtube.com/watch?v=lockupVid01');
+        assert.equal(res.tracks[0].title, 'Lockup Song');
+        assert.equal(res.tracks[0].author, 'Lockup Artist');
+        assert.equal(res.tracks[0].duration, '04:12');
+        assert.equal(res.tracks[1].url, 'https://www.youtube.com/watch?v=videoNode02');
+        assert.equal(res.tracks[1].title, 'Video Node Song');
+    });
+
+    // -----------------------------------------------------------------------
+    // Fix #4: Spotify normalization, URIs, Artist top tracks, \u00A0 & YouTube /embed/
+    // -----------------------------------------------------------------------
+    test('Fix #4: normalizeSpotifyUrl, cleanQuery, safeExtractYoutubeId (/embed/), and Spotify artist/NBSP handling', async () => {
+        const spotifyCases = [
+            [
+                'https://open.spotify.com/intl-es-419/track/4uLU6hMCjMI75M1A2tKUQC?si=1&context=spotify%3Aplaylist%3A1&nd=1&dlsi=abc&pi=xyz',
+                'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
+            ],
+            [
+                'https://play.spotify.com/tracks/4uLU6hMCjMI75M1A2tKUQC?nd=1',
+                'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
+            ],
+            [
+                'https://embed.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC',
+                'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
+            ],
+            [
+                'https://open.spotify.com/user/spotify/playlist/37i9dQZF1DXcBWIGoYBM5M?si=999',
+                'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'
+            ],
+            [
+                'spotify:track:4uLU6hMCjMI75M1A2tKUQC',
+                'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC'
+            ],
+            [
+                'spotify:user:someone:playlist:37i9dQZF1DXcBWIGoYBM5M',
+                'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'
+            ]
+        ];
+
+        for (const [input, expected] of spotifyCases) {
+            assert.equal(bot.normalizeSpotifyUrl(input), expected, `normalizeSpotifyUrl(${input})`);
+            assert.equal(bot.cleanQuery(input), expected, `cleanQuery(${input})`);
+            assert.equal(await SpotifyExtractor.prototype.validate.call({}, input, QueryType.AUTO), true);
+            assert.equal(await YoutubeExtractor.prototype.validate.call({}, input, QueryType.AUTO), false);
+        }
+
+        // YouTube /embed/ normalization & ID extraction
+        assert.equal(
+            bot.cleanQuery('https://www.youtube.com/embed/dQw4w9WgXcQ?si=abc'),
+            'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+        );
+        assert.equal(
+            bot.safeExtractYoutubeId('https://www.youtube.com/embed/dQw4w9WgXcQ?autoplay=1'),
+            'dQw4w9WgXcQ'
+        );
+
+        // Spotify /artist/<id> returns Playlist with top tracks and sanitizes \u00A0
+        const spExt = new SpotifyExtractor(bot.player.extractors, {});
+        spExt._lib = {
+            async getData(url) {
+                assert.equal(url, 'https://open.spotify.com/artist/6XyY86QOPPrYVGvF9ch6wz');
+                return {
+                    id: '6XyY86QOPPrYVGvF9ch6wz',
+                    name: 'Linkin\u00A0Park',
+                    title: 'Linkin\u00A0Park',
+                    coverArt: { sources: [{ url: 'https://i.scdn.co/image/artist-cover' }] },
+                    trackList: [
+                        {
+                            title: 'In\u00A0The\u00A0End',
+                            subtitle: 'Linkin\u00A0Park',
+                            uid: '60a0Rd6pjrkxjPbaKzXjfq',
+                            duration: 216880
+                        },
+                        {
+                            title: 'Numb',
+                            subtitle: 'Linkin\u00A0Park',
+                            uri: 'spotify:track:2nLtzopw4rPReszdYBJU6h',
+                            duration: 185586
+                        }
+                    ]
+                };
+            }
+        };
+
+        const artistRes = await spExt.handle(
+            'https://open.spotify.com/intl-es-419/artist/6XyY86QOPPrYVGvF9ch6wz?si=abc&nd=1',
+            { requestedBy: makeUser() }
+        );
+        assert.ok(artistRes.playlist, 'Artist URL must return a Playlist');
+        assert.equal(artistRes.playlist.title, 'Linkin Park');
+        assert.equal(artistRes.tracks.length, 2);
+        assert.equal(artistRes.tracks[0].title, 'In The End');
+        assert.equal(artistRes.tracks[0].author, 'Linkin Park');
+        assert.equal(artistRes.tracks[0].url, 'https://open.spotify.com/track/60a0Rd6pjrkxjPbaKzXjfq');
+        assert.equal(artistRes.tracks[1].url, 'https://open.spotify.com/track/2nLtzopw4rPReszdYBJU6h');
+    });
+
+    // -----------------------------------------------------------------------
+    // Fix #5: Audio Bridge clean query & 3-candidate fallback
+    // -----------------------------------------------------------------------
+    test('Fix #5: buildBridgeQuery cleans query and onBeforeCreateStream/bridge retry up to 3 YouTube candidates', async (t) => {
+        assert.equal(
+            bot.buildBridgeQuery({ title: 'Numb', author: 'Linkin Park' }),
+            'Linkin Park - Numb official audio'
+        );
+        assert.equal(
+            bot.buildBridgeQuery({ title: 'Linkin Park - Numb', author: 'Linkin Park' }),
+            'Linkin Park - Numb official audio'
+        );
+        assert.equal(
+            bot.buildBridgeQuery({ title: 'Bohemian Rhapsody', author: 'Unknown Artist' }),
+            'Bohemian Rhapsody official audio'
+        );
+        assert.equal(
+            bot.buildBridgeQuery({ title: 'Song\u00A0Name', author: 'My\u00A0Artist' }),
+            'My Artist - Song Name official audio'
+        );
+
+        // Test onBeforeCreateStream falling back from candidate 1 & 2 to candidate 3
+        const guild = makeGuild('g-fix5-bridge');
+        const queue = bot.player.nodes.create(guild);
+        const ytId = YoutubeExtractor.identifier;
+        const prevYtExt = bot.player.extractors.store.get(ytId);
+
+        const cand1 = makeTrack(bot.player, { title: 'Cand 1', url: 'https://www.youtube.com/watch?v=cand1111111' });
+        const cand2 = makeTrack(bot.player, { title: 'Cand 2', url: 'https://www.youtube.com/watch?v=cand2222222' });
+        const cand3 = makeTrack(bot.player, { title: 'Cand 3', url: 'https://www.youtube.com/watch?v=cand3333333' });
+        const triedUrls = [];
+
+        const fakeYtExt = {
+            identifier: ytId,
+            async stream(tr) {
+                triedUrls.push(tr.url);
+                if (tr === cand1) throw new Error('403 on cand 1');
+                if (tr === cand2) return null;
+                return new PassThrough();
+            }
+        };
+
+        bot.player.extractors.store.set(ytId, fakeYtExt);
+        let capturedSearchQuery = null;
+        t.mock.method(bot.player, 'search', async (q) => {
+            capturedSearchQuery = q;
+            return { tracks: [cand1, cand2, cand3], isEmpty: () => false, hasPlaylist: () => false };
+        });
+
+        try {
+            const spTrack = makeTrack(bot.player, {
+                title: 'Numb',
+                author: 'Linkin Park',
+                url: 'https://open.spotify.com/track/2nLtzopw4rPReszdYBJU6h',
+                source: 'spotify',
+                queryType: QueryType.SPOTIFY_SONG
+            });
+            const stream = await queue.onBeforeCreateStream(spTrack, QueryType.SPOTIFY_SONG, queue);
+            assert.equal(capturedSearchQuery, 'Linkin Park - Numb official audio');
+            assert.ok(stream instanceof PassThrough);
+            assert.equal(triedUrls.length, 3);
+            assert.equal(spTrack.bridgedTrack, cand3);
+        } finally {
+            if (prevYtExt) bot.player.extractors.store.set(ytId, prevYtExt);
+            else bot.player.extractors.store.delete(ytId);
+        }
+
+        // Test YoutubeExtractor.prototype.bridge falling back to candidate 2
+        const ytExt = new YoutubeExtractor(bot.player.extractors, {});
+        ytExt.handle = async () => ytExt.createResponse(null, [cand1, cand2, cand3]);
+        const bridgeTried = [];
+        ytExt.stream = async (tr) => {
+            bridgeTried.push(tr.url);
+            if (tr === cand1) throw new Error('Stream unavailable');
+            return new PassThrough();
+        };
+
+        const spTrack2 = makeTrack(bot.player, {
+            title: 'In The End',
+            author: 'Linkin Park',
+            url: 'https://open.spotify.com/track/60a0Rd6pjrkxjPbaKzXjfq',
+            source: 'spotify'
+        });
+        const bridgedStream = await ytExt.bridge(spTrack2);
+        assert.ok(bridgedStream instanceof PassThrough);
+        assert.equal(bridgeTried.length, 2);
+        assert.equal(spTrack2.bridgedTrack, cand2);
+    });
+
+    // -----------------------------------------------------------------------
+    // Fix #6: Edge cases (!play permissions null, !skip buffering/transitioning, startBot)
+    // -----------------------------------------------------------------------
+    test('Fix #6: !play handles null permissionsFor cleanly and !skip works during buffering/transitioning', async () => {
+        // !play with null permissionsFor
+        const guild = makeGuild('g-fix6-perms');
+        const vcNullPerms = makeVoiceChannel('vc-null-perms');
+        vcNullPerms.permissionsFor = () => null;
+        const msgNullPerms = makeMessage({ content: '!play linkin park', guild, voiceChannel: vcNullPerms });
+        await dispatchMessage(bot.client, msgNullPerms);
+        assert.ok(
+            msgNullPerms.replies[0].includes('No tengo permisos suficientes'),
+            `Expected permissions error reply, got: ${msgNullPerms.replies[0]}`
+        );
+
+        // !skip during buffering state (isPlaying=false, currentTrack=null)
+        const guildSkip = makeGuild('g-fix6-skip');
+        const vcSkip = makeVoiceChannel('vc-skip');
+        const queue = bot.player.nodes.create(guildSkip);
+        queue.dispatcher = makeFakeDispatcher(vcSkip, { playerStatus: 'buffering' });
+        queue.isPlaying = () => false;
+        queue.node.isBuffering = () => true;
+        let skipCalls = 0;
+        queue.node.skip = () => {
+            skipCalls += 1;
+            return true;
+        };
+
+        const skipMsgBuffering = makeMessage({ content: '!skip', guild: guildSkip, voiceChannel: vcSkip });
+        await dispatchMessage(bot.client, skipMsgBuffering);
+        assert.equal(skipCalls, 1, '!skip must invoke queue.node.skip() during buffering');
+        assert.ok(skipMsgBuffering.replies[0].includes('Se saltó'));
+
+        // !skip during transitioning state
+        queue.node.isBuffering = () => false;
+        queue.isTransitioning = () => true;
+        const skipMsgTransitioning = makeMessage({ content: '!skip', guild: guildSkip, voiceChannel: vcSkip });
+        await dispatchMessage(bot.client, skipMsgTransitioning);
+        assert.equal(skipCalls, 2, '!skip must invoke queue.node.skip() during transitioning');
+    });
+
+    test('Fix #6: startBot catches orphan rejection on timeout and stops retries on TokenInvalid/DisallowedIntents', async (t) => {
+        const prevToken = process.env.DISCORD_TOKEN;
+        process.env.DISCORD_TOKEN = 'fake-discord-token-for-test';
+        t.mock.method(bot.client, 'isReady', () => false);
+        t.mock.method(bot.client, 'destroy', async () => {});
+
+        try {
+            // Case A: TokenInvalid stops retry loop immediately
+            let retryScheduled = 0;
+            t.mock.method(bot.client, 'login', async () => {
+                const err = new Error('An invalid token was provided.');
+                err.code = 'TokenInvalid';
+                throw err;
+            });
+            await bot.startBot(1, {
+                scheduleRetry: () => {
+                    retryScheduled += 1;
+                }
+            });
+            assert.equal(retryScheduled, 0, 'TokenInvalid must not schedule retries');
+
+            // Case B: DisallowedIntents stops retry loop immediately
+            t.mock.method(bot.client, 'login', async () => {
+                const err = new Error('Used disallowed intents');
+                err.code = 'DisallowedIntents';
+                throw err;
+            });
+            await bot.startBot(1, {
+                scheduleRetry: () => {
+                    retryScheduled += 1;
+                }
+            });
+            assert.equal(retryScheduled, 0, 'DisallowedIntents must not schedule retries');
+
+            // Case C: Timeout with delayed rejection of loginPromise does not cause unhandledRejection
+            let orphanUnhandled = false;
+            const onUnhandled = () => {
+                orphanUnhandled = true;
+            };
+            process.once('unhandledRejection', onUnhandled);
+            t.mock.method(global, 'fetch', async () => ({
+                status: 200,
+                headers: new Headers()
+            }));
+            t.mock.method(bot.client, 'login', () => new Promise((_, reject) => {
+                setTimeout(() => reject(new Error('Late orphan rejection')), 35);
+            }));
+
+            await bot.startBot(1, {
+                timeoutMs: 15,
+                scheduleRetry: () => {
+                    retryScheduled += 1;
+                }
+            });
+            await new Promise((r) => setTimeout(r, 60));
+            process.removeListener('unhandledRejection', onUnhandled);
+
+            assert.equal(orphanUnhandled, false, 'Delayed login rejection after timeout must be caught');
+            assert.equal(retryScheduled, 1, 'Transient timeout should schedule a retry');
+        } finally {
+            if (prevToken === undefined) delete process.env.DISCORD_TOKEN;
+            else process.env.DISCORD_TOKEN = prevToken;
+        }
+    });
 });
